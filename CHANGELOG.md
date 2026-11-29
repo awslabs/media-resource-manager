@@ -12,7 +12,7 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
-## [1.6.2] - 2026-11-27
+## [1.6.2] - 2026-11-29
 
 Fixes for `cdk synth` without an AWS account, the `delete-stacks.sh`
 teardown and console errors on the **Users** page and the **Dashboard**.
