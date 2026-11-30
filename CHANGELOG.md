@@ -12,8 +12,112 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Fixed
+
+- DCV Session Manager setup finishes when the instance restarts during its
+  first boot, for example when patch automation reboots it as soon as it
+  registers with Systems Manager. The setup script
+  (`user-data/session-manager-install.sh`) copies itself to cloud-init's
+  per-boot folder and runs again on each boot until it has stored the API
+  client parameters, then writes a done marker and stops running. A rerun
+  reuses the API client it already registered, which it keeps in a
+  root-only file (mode 0600) until the parameters are stored, then deletes.
+  The broker is enabled only when setup has finished. A failed download,
+  package install, broker start, registration or parameter write stops
+  setup with an `ERROR` line in `/var/log/dcv-session-manager-install.log`
+  and stops the broker. The Session Manager Auto Scaling groups in the
+  primary stack and the hub template use ELB health checks with a 1,800 s
+  grace period, so they replace an instance whose setup failed. Before, a
+  restart during setup left the API client parameters missing, and creating
+  a workstation failed at the DCV readiness step. A running Session Manager
+  isn't replaced on upgrade; new instances get the change. Regional hubs
+  get it when you **Update** them.
+  ([#161](https://github.com/awslabs/media-resource-manager/pull/161),
+  [#84](https://github.com/awslabs/media-resource-manager/issues/84))
+
+## [1.6.2] - 2026-11-29
+
+Fixes for `cdk synth` without an AWS account, the `delete-stacks.sh`
+teardown and console errors on the **Users** page and the **Dashboard**.
+Cognito sign-ins last up to 12 hours, matching AD sign-ins. The pipeline
+template and the regional hub code are the same as in 1.6.1, so the upgrade
+is a rebuild.
+
 ### Upgrade steps
 
+- **Pipeline template changed: no.** Take the
+  [quick path](docs/UPGRADING.md#quick-path): set `GitBranch` to the new tag,
+  or start a build when `GitBranch` is `main`.
+- Regional hubs don't need an **Update**. The regional hub code fingerprint
+  (`lib/regional-hub-version.ts`) is the same as in 1.6.1, so **Regions**
+  doesn't offer one after the deploy.
+- The deploy doesn't replace the DCV Connection Gateways, so DCV sessions
+  stay connected.
+- No action needed for the Cognito sign-in limit below. Refresh tokens
+  issued before the upgrade keep the lifetime they were issued with (30 days
+  by default), so users who are signed in when you upgrade can stay
+  signed in until that token expires. Their next sign-in lasts up to
+  12 hours. ([#167](https://github.com/awslabs/media-resource-manager/pull/167))
+
+### Changed
+
+- Cognito sign-ins now last up to 12 hours, matching Active Directory
+  sign-ins; after that, users sign in again. The console's Cognito app
+  client issues refresh tokens that expire 12 hours after sign-in. ID and
+  access tokens still last 1 hour, and the console still renews them in the
+  background until the refresh token expires.
+  ([#167](https://github.com/awslabs/media-resource-manager/pull/167))
+
+### Fixed
+
+- `cdk synth` and `cdk diff` without an AWS account (no credentials and no
+  `CDK_DEFAULT_ACCOUNT`) stop with "The AWS account is unknown, so the
+  Cognito domain prefix cannot be built. Set AWS credentials, or set
+  CDK_DEFAULT_ACCOUNT to synthesize without credentials." Before, they
+  failed with a `domainPrefix` validation error from the Cognito domain.
+  With an account, the domain prefix and the synthesized templates are
+  unchanged.
+  ([#162](https://github.com/awslabs/media-resource-manager/pull/162),
+  [#156](https://github.com/awslabs/media-resource-manager/issues/156))
+- `delete-stacks.sh` deletes the network interfaces that the DCV cleanup
+  Lambda functions leave on the security groups of
+  `<acronym>-Dcv-Infrastructure` before it deletes that stack, so the stack
+  doesn't end `DELETE_FAILED` because its workstation security group is
+  still in use. It deletes only interfaces with status `available` whose
+  description starts with `AWS Lambda VPC ENI-<acronym>-`, and prints each
+  ID. It waits up to 10 minutes for such interfaces that are still in use
+  to be released, then deletes the stack.
+  ([#158](https://github.com/awslabs/media-resource-manager/pull/158))
+- When a session ends while the **Users** page or the **Dashboard** is
+  loading, the browser console doesn't log `SyntaxError: Unexpected end of
+  input`. The Users page loads users and groups only when there is a token,
+  and both pages read the response body only for a successful response. For
+  a failed response other than 401, they log the HTTP status and keep the
+  current list; the Users page also shows "Failed to fetch users".
+  ([#159](https://github.com/awslabs/media-resource-manager/pull/159),
+  [#157](https://github.com/awslabs/media-resource-manager/issues/157))
+
+## [1.6.1] - 2026-11-26
+
+Fixes for regional hub and storage deletes, hostname numbering, the
+existing-VPC analyzer and the deploy and cleanup scripts. Console sessions
+with Cognito or AD sign-in renew past the 1-hour token lifetime. The pipeline
+template and the regional hub code are the same as in 1.6.0, so the upgrade
+is a rebuild.
+
+### Upgrade steps
+
+- **Pipeline template changed: no.** Take the
+  [quick path](docs/UPGRADING.md#quick-path): set `GitBranch` to the new tag,
+  or start a build when `GitBranch` is `main`.
+- Regional hubs don't need an **Update**. The regional hub code fingerprint
+  (`lib/regional-hub-version.ts`) is the same as in 1.6.0, so **Regions**
+  doesn't offer one after the deploy.
+- The deploy doesn't replace the DCV Connection Gateways, so DCV sessions
+  stay connected.
+- Console tabs signed in before the upgrade end their session at the 1-hour
+  token expiry and show the sign-in page. Sessions started after the upgrade
+  renew as described under **Fixed**.
 - Optional, for installations that ran v1.4.3 or earlier: the log group
   `/aws/lambda/<acronym>-create-admin-groups` in the primary Region may still
   hold admin email addresses from earlier deploys. You can delete it or set a
@@ -46,7 +150,8 @@ upgrade to that version; a version without it needs only a redeploy.
   one; if another workstation has taken a later number in the meantime, the
   number stays unused. Before, each failed attempt used up a number, so
   hostnames skipped numbers.
-  ([#5](https://github.com/awslabs/media-resource-manager/issues/5))
+  ([#151](https://github.com/awslabs/media-resource-manager/pull/151),
+  [#5](https://github.com/awslabs/media-resource-manager/issues/5))
 - Deleting a storage resource whose record has no MRM storage stack works.
   When `cloudFormationStackName` is empty or doesn't start with
   `<Acronym>-Storage-` (for example `N/A` on a record for a file system MRM
@@ -137,7 +242,8 @@ upgrade to that version; a version without it needs only a redeploy.
   the end, or halfway for tokens that last 10 minutes or less), so a computer
   clock that is wrong doesn't change it, and at most one background refresh
   starts per minute. AD sessions use the same timing.
-  ([#85](https://github.com/awslabs/media-resource-manager/issues/85))
+  ([#153](https://github.com/awslabs/media-resource-manager/pull/153),
+  [#85](https://github.com/awslabs/media-resource-manager/issues/85))
 - With AD sign-in (`useCognitoAuth=false`), the console renews the 1-hour
   session token through the new `POST /auth/ldap/refresh` route, about 5
   minutes before it expires, for up to 12 hours after sign-in. The route is
@@ -152,27 +258,8 @@ upgrade to that version; a version without it needs only a redeploy.
   password or other secret is stored in the browser. The JWT authorizer now
   accepts only that same `HS256` header for AD tokens, and neither Lambda
   logs sign-in names.
-  ([#85](https://github.com/awslabs/media-resource-manager/issues/85))
-- DCV Session Manager setup finishes when the instance restarts during its
-  first boot, for example when patch automation reboots it as soon as it
-  registers with Systems Manager. The setup script
-  (`user-data/session-manager-install.sh`) copies itself to cloud-init's
-  per-boot folder and runs again on each boot until it has stored the API
-  client parameters, then writes a done marker and stops running. A rerun
-  reuses the API client it already registered, which it keeps in a
-  root-only file (mode 0600) until the parameters are stored, then deletes.
-  The broker is enabled only when setup has finished. A failed download,
-  package install, broker start, registration or parameter write stops
-  setup with an `ERROR` line in `/var/log/dcv-session-manager-install.log`
-  and stops the broker. The Session Manager Auto Scaling groups in the
-  primary stack and the hub template use ELB health checks with a 1,800 s
-  grace period, so they replace an instance whose setup failed. Before, a
-  restart during setup left the API client parameters missing, and creating
-  a workstation failed at the DCV readiness step. A running Session Manager
-  isn't replaced on upgrade; new instances get the change. Regional hubs
-  get it when you **Update** them.
-  ([#161](https://github.com/awslabs/media-resource-manager/pull/161),
-  [#84](https://github.com/awslabs/media-resource-manager/issues/84))
+  ([#154](https://github.com/awslabs/media-resource-manager/pull/154),
+  [#85](https://github.com/awslabs/media-resource-manager/issues/85))
 
 ### Security
 
@@ -790,7 +877,9 @@ client prompt.
 Earlier releases are listed on the
 [GitHub releases page](https://github.com/awslabs/media-resource-manager/releases).
 
-[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/awslabs/media-resource-manager/compare/v1.6.1...v1.6.2
+[1.6.1]: https://github.com/awslabs/media-resource-manager/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/awslabs/media-resource-manager/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/awslabs/media-resource-manager/compare/v1.4.4...v1.5.0
 [1.4.4]: https://github.com/awslabs/media-resource-manager/compare/v1.4.3...v1.4.4
