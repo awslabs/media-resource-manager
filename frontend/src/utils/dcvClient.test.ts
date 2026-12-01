@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   DCV_LAUNCH_TIMEOUT_MS,
+  DEBUG_LAUNCH_STORAGE_KEY,
   defaultLaunchMethod,
   launchDcvClient,
   toDcvClientUrl,
@@ -148,6 +149,54 @@ describe('launchDcvClient', () => {
     vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
     await expect(result).resolves.toBe('launched');
     expectListenersRemoved();
+  });
+});
+
+describe('launchDcvClient debug log', () => {
+  let log: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    setVisibility('visible');
+    log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    window.localStorage.removeItem(DEBUG_LAUNCH_STORAGE_KEY);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    document.body.innerHTML = '';
+  });
+
+  it('logs nothing and adds no extra listeners by default', async () => {
+    const addWindow = vi.spyOn(window, 'addEventListener');
+    const result = launchDcvClient(LINK, { method: 'iframe' });
+    blurAway();
+    window.dispatchEvent(new Event('focus'));
+    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
+    await expect(result).resolves.toBe('launched');
+    expect(log).not.toHaveBeenCalled();
+    expect(addWindow.mock.calls.map((call: unknown[]) => call[0])).toEqual(['blur']);
+  });
+
+  it('logs each event and the result with its reason when the key is 1, without the link', async () => {
+    window.localStorage.setItem(DEBUG_LAUNCH_STORAGE_KEY, '1');
+    const result = launchDcvClient(LINK, { method: 'iframe' });
+    window.dispatchEvent(new Event('blur'));
+    window.dispatchEvent(new Event('focus'));
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
+    await expect(result).resolves.toBe('not-detected');
+
+    const lines = log.mock.calls.map((call: unknown[]) => String(call[0]));
+    expect(lines.map((l: string) => l.replace(/\+\d+ ms /, ''))).toEqual([
+      `[${DEBUG_LAUNCH_STORAGE_KEY}] launch`,
+      `[${DEBUG_LAUNCH_STORAGE_KEY}] blur`,
+      `[${DEBUG_LAUNCH_STORAGE_KEY}] focus`,
+      `[${DEBUG_LAUNCH_STORAGE_KEY}] result: not-detected`,
+    ]);
+    expect(log.mock.calls[0][1]).toMatchObject({ method: 'iframe', timeoutMs: DCV_LAUNCH_TIMEOUT_MS });
+    expect(log.mock.calls[3][1]).toMatchObject({ reason: 'blurred, but focus was back at the deadline', blurred: true });
+    expect(JSON.stringify(log.mock.calls)).not.toContain('authToken');
   });
 });
 

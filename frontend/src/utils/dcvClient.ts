@@ -127,24 +127,55 @@ export interface LaunchDcvClientOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Set this localStorage key to '1' to log what launch detection sees: each
+ * blur, focus, visibilitychange and pagehide with the time since the launch,
+ * and the result with its reason. For debugging false "didn't open"
+ * prompts. The log never includes the link (it carries the session token).
+ */
+export const DEBUG_LAUNCH_STORAGE_KEY = 'mrm.debugLaunch';
+
+function launchDebugEnabled(): boolean {
+  try {
+    return window.localStorage?.getItem(DEBUG_LAUNCH_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export function launchDcvClient(
   url: string,
   { timeoutMs = DCV_LAUNCH_TIMEOUT_MS, method = defaultLaunchMethod(), signal }: LaunchDcvClientOptions = {},
 ): Promise<DcvLaunchResult> {
   if (signal?.aborted) return Promise.resolve('not-detected');
+  const debug = launchDebugEnabled();
+  const startedAt = performance.now();
+  const log = (event: string, detail: Record<string, unknown> = {}) => {
+    if (!debug) return;
+    console.log(`[${DEBUG_LAUNCH_STORAGE_KEY}] +${Math.round(performance.now() - startedAt)} ms ${event}`, {
+      hasFocus: document.hasFocus(),
+      visibilityState: document.visibilityState,
+      ...detail,
+    });
+  };
   return new Promise((resolve) => {
     let iframe: HTMLIFrameElement | null = null;
     let settled = false;
 
-    const finish = (result: DcvLaunchResult) => {
+    const finish = (result: DcvLaunchResult, reason: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutId);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       signal?.removeEventListener('abort', onAbort);
+      if (debug) {
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('pagehide', onPageHide);
+      }
       iframe?.remove();
       iframe = null;
+      log(`result: ${result}`, { reason, blurred });
       resolve(result);
     };
     // A blur alone isn't proof: a browser or OS prompt, or a click into
@@ -153,21 +184,32 @@ export function launchDcvClient(
     let blurred = false;
     const onBlur = () => {
       blurred = true;
+      log('blur');
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') finish('launched');
+      log('visibilitychange');
+      if (document.visibilityState === 'hidden') finish('launched', 'page hidden');
     };
+    // Logged only; they don't change the result.
+    const onFocus = () => log('focus');
+    const onPageHide = () => log('pagehide');
 
-    const onAbort = () => finish('not-detected');
+    const onAbort = () => finish('not-detected', 'aborted');
 
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    if (debug) {
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('pagehide', onPageHide);
+    }
     signal?.addEventListener('abort', onAbort);
-    const timeoutId = setTimeout(
-      () => finish(blurred && !document.hasFocus() ? 'launched' : 'not-detected'),
-      timeoutMs,
-    );
+    const timeoutId = setTimeout(() => {
+      if (!blurred) finish('not-detected', 'no blur before the deadline');
+      else if (document.hasFocus()) finish('not-detected', 'blurred, but focus was back at the deadline');
+      else finish('launched', 'blurred and still without focus at the deadline');
+    }, timeoutMs);
 
+    log('launch', { method, timeoutMs });
     try {
       if (method === 'iframe') {
         iframe = document.createElement('iframe');
@@ -179,7 +221,7 @@ export function launchDcvClient(
       }
     } catch (error) {
       console.error('Could not open the DCV client link:', error);
-      finish('not-detected');
+      finish('not-detected', 'opening the link threw');
     }
   });
 }
