@@ -39,7 +39,7 @@ afterEach(() => {
 function render(value: NativeClientTransportOverride, onSave: (v: NativeClientTransportOverride) => Promise<void>) {
   act(() => {
     root.render(
-      <NativeClientProtocolOverride value={value} onSave={onSave} defaultLabel="Settings" help="help text" />,
+      <NativeClientProtocolOverride value={value} onSave={onSave} help="Default uses Settings." />,
     );
   });
 }
@@ -65,9 +65,23 @@ async function choose(label: string) {
 describe('NativeClientProtocolOverride', () => {
   it('shows Default for no override and the protocol for a stored one', () => {
     render(null, vi.fn());
-    expect(shown()).toBe('Default (Settings)');
+    expect(shown()).toBe('Default');
     render('websocket', vi.fn());
     expect(shown()).toBe('TCP (WebSocket)');
+  });
+
+  it('offers three short options in a popup sized to them, with the fallback in the help text', async () => {
+    render(null, vi.fn());
+    expect(container.textContent).toContain('Default uses Settings.');
+    const selector = container.querySelector('.ant-select') as HTMLElement;
+    await act(async () => {
+      selector.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    const labels = Array.from(document.querySelectorAll('.ant-select-item-option')).map((o) => o.textContent);
+    expect(labels).toEqual(['Default', 'QUIC (UDP)', 'TCP (WebSocket)']);
+    // popupMatchSelectWidth={false}: the popup gets no width copied from the select.
+    const popup = document.querySelector('.ant-select-dropdown') as HTMLElement;
+    expect(popup.style.width).toBe('');
   });
 
   it('saves TCP as websocket and Default as null', async () => {
@@ -76,7 +90,7 @@ describe('NativeClientProtocolOverride', () => {
     await choose('TCP (WebSocket)');
     expect(onSave).toHaveBeenLastCalledWith('websocket');
     expect(shown()).toBe('TCP (WebSocket)');
-    await choose('Default (Settings)');
+    await choose('Default');
     expect(onSave).toHaveBeenLastCalledWith(null);
     await choose('QUIC (UDP)');
     expect(onSave).toHaveBeenLastCalledWith('quic');

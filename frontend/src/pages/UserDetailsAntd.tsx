@@ -471,8 +471,7 @@ const UserDetailsAntd: React.FC<UserDetailsAntdProps> = ({
                 <NativeClientProtocolOverride
                   value={nativeClientTransport}
                   onSave={saveNativeClientTransport}
-                  defaultLabel="workstation override or Settings"
-                  help="How the Amazon DCV client connects for this user, on any workstation. Use TCP when the user's network blocks UDP. This overrides Settings. If the workstation also has an override and the two differ, TCP is used."
+                  help="How the Amazon DCV client connects for this user, on any workstation. Use TCP when the user's network blocks UDP. This overrides Settings. If the workstation also has an override and the two differ, TCP is used. Default uses the workstation's override if set, otherwise Settings."
                 />
               </div>
             </>
