@@ -22,15 +22,13 @@ export interface NativeClientProtocolOverrideProps {
   value: NativeClientTransportOverride;
   /** Saves a new override; throw to show the error and keep the old value. */
   onSave: (value: NativeClientTransportOverride) => Promise<void>;
-  /** What "Default" falls back to, e.g. "the user's override or Settings". */
-  defaultLabel: string;
+  /** Shown below the select; says what Default falls back to. */
   help: string;
 }
 
 const NativeClientProtocolOverride: React.FC<NativeClientProtocolOverrideProps> = ({
   value,
   onSave,
-  defaultLabel,
   help,
 }) => {
   const [current, setCurrent] = useState<OptionValue>(value ?? DEFAULT_OPTION);
@@ -63,10 +61,11 @@ const NativeClientProtocolOverride: React.FC<NativeClientProtocolOverrideProps> 
         onChange={handleChange}
         loading={saving}
         disabled={saving}
-        style={{ width: 260 }}
+        style={{ minWidth: 200 }}
+        popupMatchSelectWidth={false}
         aria-label="Native client protocol"
         options={[
-          { value: DEFAULT_OPTION, label: `Default (${defaultLabel})` },
+          { value: DEFAULT_OPTION, label: 'Default' },
           { value: 'quic', label: 'QUIC (UDP)' },
           { value: 'websocket', label: 'TCP (WebSocket)' },
         ]}
