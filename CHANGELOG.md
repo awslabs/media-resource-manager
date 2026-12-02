@@ -46,9 +46,12 @@ upgrade to that version; a version without it needs only a redeploy.
   server's connection count (`get-session-connections`). A client that
   connects shows nothing, also when macOS opens the client window behind the
   browser. When no connection reaches the workstation after about 20 seconds,
-  the console shows one hint with a link to download the Amazon DCV client,
-  **Connect in browser** when browser sessions are on, and **Retry over TCP**
-  for a QUIC session. When the check can't run, for example for a regional hub
+  the console shows one banner at the top of the page, "The DCV client didn't
+  connect to <workstation>", with **Download the DCV client**, **Connect in
+  browser** when browser sessions are on, and **Retry over TCP** for a QUIC
+  session. Troubleshooting tips sit behind **More help**. The banner can be
+  closed, and it closes by itself when the client connects within the next
+  40 seconds. When the check can't run, for example for a regional hub
   before its next **Update**, the console shows nothing. The **DCV client
   didn't open** dialog, which relied on the browser window losing focus, is
   removed.

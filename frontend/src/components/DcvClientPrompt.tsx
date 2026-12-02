@@ -1,8 +1,8 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import React, { useEffect, useRef } from 'react';
-import { Button, Space, Typography, notification } from 'antd';
+import React, { useEffect, useRef, useState } from 'react';
+import { Alert, Button, Space } from 'antd';
 import { DownloadOutlined } from '@ant-design/icons';
 import {
   DCV_CLIENT_DOWNLOAD_URL,
@@ -14,10 +14,16 @@ import {
 } from '../utils/dcvClient';
 import { DcvApiService } from '../utils/dcvApi';
 
-const { Paragraph } = Typography;
+/** The workstation a native connect was for. */
+interface ConnectTarget {
+  instanceId?: string;
+  /** Shown in the banner title; the instance ID when the page has no name. */
+  workstationName?: string;
+}
 
-/** One hint at a time: opening it again replaces the one shown. */
-export const NOT_CONNECTED_HINT_KEY = 'dcv-client-not-connected';
+interface NotConnected extends ConnectTarget {
+  check: NativeConnectionCheck;
+}
 
 /**
  * Open the DCV client and check with the DCV server that it connected.
@@ -25,120 +31,143 @@ export const NOT_CONNECTED_HINT_KEY = 'dcv-client-not-connected';
  * pages.
  *
  * With a `check`, it polls the session's connection count (#69, #139). When
- * no client has connected after about 20 seconds, it shows one non-blocking
- * hint: download the client, connect in the browser, and for a QUIC link
- * Retry over TCP. A check that fails or can't run shows nothing.
+ * no client has connected after about 20 seconds, it shows one banner: download
+ * the client, connect in the browser, and for a QUIC link Retry over TCP, with
+ * troubleshooting tips behind More help. A check that fails or can't run shows
+ * nothing.
  *
- * `promptModal` holds the hint; render it once in the page.
+ * `banner` holds it; render it once at the top of the page content, under the
+ * breadcrumb.
  */
 export function useDcvClientPrompt(browserSessionsEnabled: boolean) {
-  const [hints, promptModal] = notification.useNotification();
-  // The connection check still running; a new connect or unmount stops it.
+  const [notConnected, setNotConnected] = useState<NotConnected | null>(null);
+  const [showHelp, setShowHelp] = useState(false);
+  // The connection check still running; a new connect, Close or unmount stops it.
   const connectionCheck = useRef<AbortController | null>(null);
 
   useEffect(() => () => connectionCheck.current?.abort(), []);
 
-  const stopCheck = () => {
+  const closeBanner = () => {
     connectionCheck.current?.abort();
     connectionCheck.current = null;
+    setNotConnected(null);
   };
 
-  const closeHint = () => {
-    stopCheck();
-    hints.destroy(NOT_CONNECTED_HINT_KEY);
-  };
-
-  const showHint = (check: NativeConnectionCheck, instanceId: string | undefined, controller: AbortController) => {
-    const { tcpUrl } = check;
-    const showBrowserOption = browserSessionsEnabled && !!instanceId;
-    hints.open({
-      key: NOT_CONNECTED_HINT_KEY,
-      title: "The DCV client didn't connect",
-      description: (
-        <>
-          <Paragraph style={{ marginBottom: 8 }}>
-            No connection from the Amazon DCV client reached the workstation.
-          </Paragraph>
-          <ul style={{ paddingInlineStart: 20, marginBottom: 0 }}>
-            <li>If the client isn't installed, download it, then connect again.</li>
-            {tcpUrl && (
-              <li>
-                If the client opened, UDP may be blocked. Retry over TCP opens the same session over
-                TCP port 8443 instead of QUIC (UDP port 8444). To use TCP every time, ask an
-                administrator to set the native client protocol to TCP for this workstation or for
-                your user.
-              </li>
-            )}
-            <li>If the client is asking you to trust a certificate or sign in, finish that and close this message.</li>
-          </ul>
-        </>
-      ),
-      actions: (
-        <Space wrap>
-          <Button
-            size="small"
-            icon={<DownloadOutlined />}
-            href={DCV_CLIENT_DOWNLOAD_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Download the DCV client
-          </Button>
-          {showBrowserOption && (
-            <Button size="small" onClick={() => connectInBrowser(instanceId!)}>
-              Connect in browser
-            </Button>
-          )}
-          {tcpUrl && (
-            <Button type="primary" size="small" onClick={() => retryOverTcp(check, tcpUrl, instanceId)}>
-              Retry over TCP
-            </Button>
-          )}
-        </Space>
-      ),
-      duration: false,
-      placement: 'bottomRight',
-      // Closing the hint ends its late check.
-      onClose: () => controller.abort(),
-    });
-  };
-
-  const watchConnection = async (check: NativeConnectionCheck, instanceId?: string) => {
+  const watchConnection = async (check: NativeConnectionCheck, target: ConnectTarget) => {
     const controller = new AbortController();
     connectionCheck.current = controller;
     const count = () => DcvApiService.getSessionConnections(check.serverId, check.sessionId);
     const result = await waitForNativeConnection(count, { signal: controller.signal });
     if (result !== 'not-connected' || controller.signal.aborted) return;
-    showHint(check, instanceId, controller);
-    // Keep checking, so the hint goes away if the client connects late.
+    setShowHelp(false);
+    setNotConnected({ check, ...target });
+    // Keep checking, so the banner goes away if the client connects late.
     const late = await waitForNativeConnection(count, {
       signal: controller.signal,
       timeoutMs: NATIVE_CONNECT_LATE_MS,
       fastWindowMs: 0,
     });
-    if (late === 'connected' && !controller.signal.aborted) hints.destroy(NOT_CONNECTED_HINT_KEY);
+    if (late === 'connected' && !controller.signal.aborted) {
+      setNotConnected((current) => (current?.check === check ? null : current));
+    }
   };
 
   /**
    * Open the link, then check the connection in the background. Without a
    * `check` (no session ID in the response) nothing is checked or shown.
    */
-  const connectWithClient = (dcvUrl: string, instanceId?: string, check?: NativeConnectionCheck) => {
-    closeHint();
+  const connectWithClient = (
+    dcvUrl: string,
+    instanceId?: string,
+    check?: NativeConnectionCheck,
+    workstationName?: string,
+  ) => {
+    closeBanner();
     openDcvClientLink(dcvUrl);
-    if (check) void watchConnection(check, instanceId);
+    if (check) void watchConnection(check, { instanceId, workstationName });
   };
 
   // Runs inside the click handler, so the link opens with a fresh user
   // gesture. The TCP link is checked like any other, without a further retry.
-  const retryOverTcp = (check: NativeConnectionCheck, tcpUrl: string, instanceId?: string) => {
-    connectWithClient(tcpUrl, instanceId, { serverId: check.serverId, sessionId: check.sessionId });
+  const retryOverTcp = () => {
+    if (!notConnected?.check.tcpUrl) return;
+    const { check, instanceId, workstationName } = notConnected;
+    connectWithClient(check.tcpUrl!, instanceId, { serverId: check.serverId, sessionId: check.sessionId }, workstationName);
   };
 
-  const connectInBrowser = (instanceId: string) => {
-    openBrowserViewer(instanceId);
-    closeHint();
+  const connectInBrowser = () => {
+    if (notConnected?.instanceId) openBrowserViewer(notConnected.instanceId);
+    closeBanner();
   };
 
-  return { connectWithClient, promptModal };
+  let banner: React.ReactNode = null;
+  if (notConnected) {
+    const { check, instanceId, workstationName } = notConnected;
+    const tcpUrl = check.tcpUrl;
+    const name = workstationName || instanceId || 'the workstation';
+    banner = (
+      <Alert
+        // A new banner (another connect) starts with its own closed state.
+        key={check.sessionId + (tcpUrl ? ':quic' : ':tcp')}
+        type="warning"
+        showIcon
+        // closeIcon: true makes it closable; an object with only onClose doesn't.
+        closable={{ closeIcon: true, onClose: closeBanner, 'aria-label': 'Close' }}
+        style={{ marginBottom: 16 }}
+        title={`The DCV client didn't connect to ${name}`}
+        action={(
+          <Space wrap>
+            <Button
+              size="small"
+              icon={<DownloadOutlined />}
+              href={DCV_CLIENT_DOWNLOAD_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Download the DCV client
+            </Button>
+            {browserSessionsEnabled && instanceId && (
+              <Button size="small" onClick={connectInBrowser}>
+                Connect in browser
+              </Button>
+            )}
+            {tcpUrl && (
+              <Button type="primary" size="small" onClick={retryOverTcp}>
+                Retry over TCP
+              </Button>
+            )}
+          </Space>
+        )}
+        description={(
+          <>
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0 }}
+              aria-expanded={showHelp}
+              onClick={() => setShowHelp((shown) => !shown)}
+            >
+              More help
+            </Button>
+            {showHelp && (
+              <ul style={{ paddingInlineStart: 20, margin: '8px 0 0' }}>
+                <li>If the client isn't installed, download it, then connect again.</li>
+                {tcpUrl && (
+                  <li>
+                    If the client opened, UDP may be blocked. Retry over TCP opens the same session over
+                    TCP port 8443 instead of QUIC (UDP port 8444). To use TCP every time, ask an
+                    administrator to set the native client protocol to TCP for this workstation or for
+                    your user.
+                  </li>
+                )}
+                <li>If the client is asking you to trust a certificate or sign in, finish that and close this message.</li>
+              </ul>
+            )}
+          </>
+        )}
+      />
+    );
+  }
+
+  return { connectWithClient, banner };
 }
