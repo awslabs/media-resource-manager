@@ -53,7 +53,8 @@ upgrade to that version; a version without it needs only a redeploy.
   didn't open** dialog, which relied on the browser window losing focus, is
   removed. The Workstations list, the Dashboard and workstation details show
   a **Need the DCV client? Download** link next to Connect.
-  ([#69](https://github.com/awslabs/media-resource-manager/issues/69))
+  ([#170](https://github.com/awslabs/media-resource-manager/pull/170),
+  [#69](https://github.com/awslabs/media-resource-manager/issues/69))
 
 ## [1.6.2] - 2026-11-29
 
