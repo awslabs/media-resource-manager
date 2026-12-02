@@ -94,7 +94,7 @@ const WorkstationDetailsAntd: React.FC<WorkstationDetailsAntdProps> = ({
 
   const [browserSessionsEnabled, setBrowserSessionsEnabled] = useState(true);
   const [nativeClientTransport, setNativeClientTransport] = useState(DEFAULT_NATIVE_CLIENT_TRANSPORT);
-  const { connectWithClient, promptModal: dcvClientPromptModal } = useDcvClientPrompt(browserSessionsEnabled);
+  const { connectWithClient, banner: dcvClientBanner } = useDcvClientPrompt(browserSessionsEnabled);
 
   useEffect(() => {
     if (instanceId) {
@@ -307,6 +307,7 @@ const WorkstationDetailsAntd: React.FC<WorkstationDetailsAntdProps> = ({
         nativeClientUrl(sessionData, nativeClientTransport),
         instanceId,
         nativeConnectionCheck(sessionData, instanceId, nativeClientTransport),
+        details?.workstation?.workstationName,
       );
     } catch (error) {
       console.error('Error connecting to workstation:', error);
@@ -727,6 +728,7 @@ const WorkstationDetailsAntd: React.FC<WorkstationDetailsAntdProps> = ({
             { title: workstation?.workstationName || instanceId || 'Details' },
           ]}
         />
+        {dcvClientBanner}
 
         {/* Header with actions */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 24 }}>
@@ -926,7 +928,6 @@ const WorkstationDetailsAntd: React.FC<WorkstationDetailsAntdProps> = ({
             )}
           </Space>
         </Modal>
-        {dcvClientPromptModal}
       </div>
     </AppLayoutAntd>
   );

@@ -35,7 +35,7 @@ import WorkstationStartModal from '../components/WorkstationStartModal';
 import Navigation from '../components/Navigation';
 import { getAuthToken, handleAuthError } from '../utils/auth';
 import { apiCall } from '../utils/api';
-import { nativeClientUrl, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
+import { DCV_CLIENT_DOWNLOAD_URL, nativeClientUrl, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
 import { postCreateSession, sessionNameFor, STARTING_SESSION_MESSAGE } from '../utils/dcvViewer';
 import { INSTANCE_TYPE_CATALOG } from './Settings';
 
@@ -2995,7 +2995,7 @@ const WorkstationManagement: React.FC<WorkstationManagementProps> = ({ user, isA
               variant="primary" 
               iconName="external"
               onClick={() => {
-                window.open('https://download.nice-dcv.com/', '_blank');
+                window.open(DCV_CLIENT_DOWNLOAD_URL, '_blank');
               }}
             >
               Download DCV Client
