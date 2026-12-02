@@ -54,7 +54,7 @@ import { getAuthToken, handleAuthError } from '../utils/auth';
 import { apiCall } from '../utils/api';
 import { nativeClientUrl, nativeConnectionCheck, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
 import { postCreateSession, sessionNameFor, STARTING_SESSION_MESSAGE } from '../utils/dcvViewer';
-import { useDcvClientPrompt } from '../components/DcvClientPrompt';
+import { DcvClientDownloadLink, useDcvClientPrompt } from '../components/DcvClientPrompt';
 import { useInstanceTypeCatalog } from '../hooks/useInstanceTypeCatalog';
 
 const { Title, Text, Link } = Typography;
@@ -1961,6 +1961,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
           <Title level={3} style={{ margin: 0 }}>Workstations</Title>
           <Space>
+            <DcvClientDownloadLink />
             <Tooltip title={isAutoRefreshing ? 'Auto-refreshing...' : 'Refresh'}>
               <Button
                 icon={isAutoRefreshing ? <SyncOutlined spin /> : <ReloadOutlined />}
