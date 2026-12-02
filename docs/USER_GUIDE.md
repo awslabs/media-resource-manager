@@ -156,8 +156,7 @@ Once your workstation is running:
   browser sessions are on, **Connect in browser**. For a QUIC connection it
   also offers **Retry over TCP**, which opens the same session over TCP port
   8443. If TCP works every time, ask an administrator to set the workstation
-  or your user to TCP. The **Need the DCV client? Download** link next to
-  **Connect** opens the download page at any time.
+  or your user to TCP.
 
 ### Stopping a Workstation
 

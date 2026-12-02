@@ -14,22 +14,10 @@ import {
 } from '../utils/dcvClient';
 import { DcvApiService } from '../utils/dcvApi';
 
-const { Paragraph, Text, Link } = Typography;
+const { Paragraph } = Typography;
 
 /** One hint at a time: opening it again replaces the one shown. */
 export const NOT_CONNECTED_HINT_KEY = 'dcv-client-not-connected';
-
-/** "Need the DCV client? Download", shown next to the native Connect actions. */
-export function DcvClientDownloadLink() {
-  return (
-    <Text type="secondary" style={{ whiteSpace: 'nowrap' }}>
-      Need the DCV client?{' '}
-      <Link href={DCV_CLIENT_DOWNLOAD_URL} target="_blank" rel="noopener noreferrer">
-        <DownloadOutlined /> Download
-      </Link>
-    </Text>
-  );
-}
 
 /**
  * Open the DCV client and check with the DCV server that it connected.

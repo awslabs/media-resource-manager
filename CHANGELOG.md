@@ -51,8 +51,7 @@ upgrade to that version; a version without it needs only a redeploy.
   for a QUIC session. When the check can't run, for example for a regional hub
   before its next **Update**, the console shows nothing. The **DCV client
   didn't open** dialog, which relied on the browser window losing focus, is
-  removed. The Workstations list, the Dashboard and workstation details show
-  a **Need the DCV client? Download** link next to Connect.
+  removed.
   ([#170](https://github.com/awslabs/media-resource-manager/pull/170),
   [#69](https://github.com/awslabs/media-resource-manager/issues/69))
 

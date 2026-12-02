@@ -46,7 +46,7 @@ import {
   type NativeClientTransportOverride,
 } from '../utils/dcvClient';
 import { postCreateSession, sessionNameFor, STARTING_SESSION_MESSAGE } from '../utils/dcvViewer';
-import { DcvClientDownloadLink, useDcvClientPrompt } from '../components/DcvClientPrompt';
+import { useDcvClientPrompt } from '../components/DcvClientPrompt';
 import NativeClientProtocolOverride from '../components/NativeClientProtocolOverride';
 
 const { Title, Text, Link } = Typography;
@@ -744,7 +744,6 @@ const WorkstationDetailsAntd: React.FC<WorkstationDetailsAntdProps> = ({
             <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/workstations')}>
               Back
             </Button>
-            {isRunning && <DcvClientDownloadLink />}
             {isRunning && (
               <Button
                 type="primary"

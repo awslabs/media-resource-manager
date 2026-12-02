@@ -26,7 +26,7 @@ vi.mock('../utils/dcvApi', () => ({
   DcvApiService: { getSessionConnections: (...args: unknown[]) => getSessionConnections(...args) },
 }));
 
-import { DcvClientDownloadLink, useDcvClientPrompt } from './DcvClientPrompt';
+import { useDcvClientPrompt } from './DcvClientPrompt';
 import {
   DCV_CLIENT_DOWNLOAD_URL,
   NATIVE_CONNECT_CHECK_MS,
@@ -271,21 +271,5 @@ describe('native client connection check', () => {
     await advance(NATIVE_CONNECT_CHECK_MS);
     expect(getSessionConnections.mock.calls.every(([serverId]) => serverId === 'ws-other')).toBe(true);
     expect(warnings()).toEqual(["The DCV client didn't connect"]);
-  });
-});
-
-describe('DcvClientDownloadLink', () => {
-  it('links to the DCV client download page in a new tab', () => {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    act(() => root.render(<DcvClientDownloadLink />));
-    expect(container.textContent?.replace(/\s+/g, ' ').trim()).toBe('Need the DCV client? Download');
-    const link = container.querySelector('a')!;
-    expect(link.getAttribute('href')).toBe(DCV_CLIENT_DOWNLOAD_URL);
-    expect(link.getAttribute('target')).toBe('_blank');
-    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
-    act(() => root.unmount());
-    container.remove();
   });
 });

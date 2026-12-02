@@ -41,7 +41,7 @@ import { getAuthToken, handleAuthError } from '../utils/auth';
 import { apiCall } from '../utils/api';
 import { nativeClientUrl, nativeConnectionCheck, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
 import { postCreateSession, sessionNameFor, STARTING_SESSION_MESSAGE } from '../utils/dcvViewer';
-import { DcvClientDownloadLink, useDcvClientPrompt } from '../components/DcvClientPrompt';
+import { useDcvClientPrompt } from '../components/DcvClientPrompt';
 
 const { Title, Text } = Typography;
 
@@ -748,7 +748,6 @@ const DashboardAntd: React.FC<DashboardProps> = ({
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
           <Title level={3} style={{ margin: 0 }}>Workstations</Title>
           <Space>
-            <DcvClientDownloadLink />
             <Button
               icon={isAutoRefreshing ? <LoadingOutlined spin /> : <ReloadOutlined />}
               onClick={fetchWorkstations}
