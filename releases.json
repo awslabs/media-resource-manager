@@ -2,6 +2,24 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "version": "1.6.2",
+      "pipelineTemplateChanged": false,
+      "hubUpdate": false,
+      "hubFingerprint": "33026b9a65b767b8",
+      "sessionsDisconnect": false,
+      "adminAction": false,
+      "notes": "No action needed; redeploy. Users signed in before the upgrade keep their refresh token until it expires; their next Cognito sign-in lasts up to 12 hours."
+    },
+    {
+      "version": "1.6.1",
+      "pipelineTemplateChanged": false,
+      "hubUpdate": false,
+      "hubFingerprint": "33026b9a65b767b8",
+      "sessionsDisconnect": false,
+      "adminAction": false,
+      "notes": "No action needed; redeploy. Console tabs signed in before the upgrade end their session at the 1-hour token expiry."
+    },
+    {
       "version": "1.6.0",
       "pipelineTemplateChanged": true,
       "hubUpdate": true,
