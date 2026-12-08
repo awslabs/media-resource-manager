@@ -40,6 +40,24 @@ upgrade to that version; a version without it needs only a redeploy.
   ([#166](https://github.com/awslabs/media-resource-manager/pull/166),
   [#139](https://github.com/awslabs/media-resource-manager/issues/139))
 
+### Fixed
+
+- The console checks every native client connect, QUIC and TCP, with the DCV
+  server's connection count (`get-session-connections`). A client that
+  connects shows nothing, also when macOS opens the client window behind the
+  browser. When no connection reaches the workstation after about 20 seconds,
+  the console shows one banner at the top of the page, "The DCV client didn't
+  connect to <workstation>", with **Download the DCV client**, **Connect in
+  browser** when browser sessions are on, and **Retry over TCP** for a QUIC
+  session. Troubleshooting tips sit behind **More help**. The banner can be
+  closed, and it closes by itself when the client connects within the next
+  40 seconds. When the check can't run, for example for a regional hub
+  before its next **Update**, the console shows nothing. The **DCV client
+  didn't open** dialog, which relied on the browser window losing focus, is
+  removed.
+  ([#170](https://github.com/awslabs/media-resource-manager/pull/170),
+  [#69](https://github.com/awslabs/media-resource-manager/issues/69))
+
 ## [1.6.2] - 2026-11-29
 
 Fixes for `cdk synth` without an AWS account, the `delete-stacks.sh`

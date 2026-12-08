@@ -150,10 +150,15 @@ Once your workstation is running:
   applies. **Default** means no override at that level, and an override stays
   as set when the Settings value changes. Native client links only: browser
   sessions always use TCP.
-- If the client opens over QUIC but doesn't connect within about 20 seconds,
-  the console shows **The DCV client didn't connect** with **Retry over
-  TCP**, which opens the same session over TCP port 8443. If TCP works every
-  time, ask an administrator to set the workstation or your user to TCP.
+- After **Connect**, the console asks the DCV server whether the client
+  connected. If no connection arrives within about 20 seconds, a banner at the
+  top of the page says **The DCV client didn't connect to** the workstation,
+  with **Download the DCV client** and, when browser sessions are on,
+  **Connect in browser**. For a QUIC connection it also offers **Retry over
+  TCP**, which opens the same session over TCP port 8443. **More help** shows
+  troubleshooting tips. The banner closes by itself if the client connects
+  later. If TCP works every time, ask an administrator to set the workstation
+  or your user to TCP.
 
 ### Stopping a Workstation
 

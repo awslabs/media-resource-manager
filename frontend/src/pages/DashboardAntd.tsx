@@ -92,7 +92,7 @@ const DashboardAntd: React.FC<DashboardProps> = ({
   const [stoppingInstances, setStoppingInstances] = useState<Set<string>>(new Set());
   const [browserSessionsEnabled, setBrowserSessionsEnabled] = useState(true);
   const [nativeClientTransport, setNativeClientTransport] = useState(DEFAULT_NATIVE_CLIENT_TRANSPORT);
-  const { connectWithClient, promptModal: dcvClientPromptModal } = useDcvClientPrompt(browserSessionsEnabled);
+  const { connectWithClient, banner: dcvClientBanner } = useDcvClientPrompt(browserSessionsEnabled);
   const [isAutoRefreshing, setIsAutoRefreshing] = useState(false);
   const [actionAlert, setActionAlert] = useState<{type: 'success' | 'error' | 'info', message: string} | null>(null);
 
@@ -368,6 +368,7 @@ const DashboardAntd: React.FC<DashboardProps> = ({
           nativeClientUrl(data, nativeClientTransport),
           instanceId,
           nativeConnectionCheck(data, instanceId, nativeClientTransport),
+          workstations.find((ws) => ws.instanceId === instanceId)?.workstationName,
         );
       } else {
         throw new Error('Failed to create DCV session');
@@ -744,6 +745,7 @@ const DashboardAntd: React.FC<DashboardProps> = ({
       onChangePassword={onChangePassword}
     >
       <div style={{ maxWidth: 1600, margin: '0 auto' }}>
+        {dcvClientBanner}
         {/* Header */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
           <Title level={3} style={{ margin: 0 }}>Workstations</Title>
@@ -888,7 +890,6 @@ const DashboardAntd: React.FC<DashboardProps> = ({
           />
         </Space>
       </Modal>
-      {dcvClientPromptModal}
       </div>
     </AppLayoutAntd>
   );
