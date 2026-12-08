@@ -2,6 +2,15 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "version": "1.7.0",
+      "pipelineTemplateChanged": false,
+      "hubUpdate": true,
+      "hubFingerprint": "6574a02237442ced",
+      "sessionsDisconnect": false,
+      "adminAction": false,
+      "notes": "Update regional hubs after the deploy. The deploy and the hub Update don't replace the DCV Connection Gateways or a running Session Manager, so DCV sessions stay connected. Workstations in a regional hub get the native client connection check after the hub's Update."
+    },
+    {
       "version": "1.6.2",
       "pipelineTemplateChanged": false,
       "hubUpdate": false,

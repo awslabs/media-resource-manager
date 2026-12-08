@@ -12,6 +12,39 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-08
+
+Adds a native client protocol override for one workstation or one user, a
+check after a native client link opens with **Retry over TCP**, and
+`scripts/upgrade.sh` with release metadata in `releases.json`. Fixes DCV
+Session Manager setup when the instance restarts during its first boot. The
+pipeline template is the same as in 1.6.2. The regional hub code changed, so
+update each hub after the deploy. The deploy and the hub Update don't replace
+the DCV Connection Gateways, so DCV sessions stay connected.
+
+### Upgrade steps
+
+- **Pipeline template changed: no.** Take the
+  [quick path](docs/UPGRADING.md#quick-path): set `GitBranch` to the new tag,
+  or start a build when `GitBranch` is `main`.
+- After the deploy finishes, open **Regions** in the MRM console and click
+  **Update** on each regional hub. The regional hub code fingerprint
+  (`lib/regional-hub-version.ts`) changes to `6574a02237442ced`. The hub
+  Update brings in the native client connection check
+  ([#166](https://github.com/awslabs/media-resource-manager/pull/166),
+  [#170](https://github.com/awslabs/media-resource-manager/pull/170)) and the
+  Session Manager setup and health check change
+  ([#161](https://github.com/awslabs/media-resource-manager/pull/161)).
+- The deploy and the hub Update don't replace the DCV Connection Gateways or
+  a running Session Manager, so DCV sessions stay connected. New Session
+  Manager instances get the new setup script. The Session Manager Auto
+  Scaling groups use ELB health checks from this release, so a Session
+  Manager that fails its target group health checks after the deploy or hub
+  Update is replaced.
+- No action needed for the native client protocol override. With no override
+  set, connections use **Settings → Session Management → Native client
+  protocol** as before.
+
 ### Added
 
 - Administrators can set the native client protocol for one workstation
@@ -97,6 +130,13 @@ upgrade to that version; a version without it needs only a redeploy.
   get it when you **Update** them.
   ([#161](https://github.com/awslabs/media-resource-manager/pull/161),
   [#84](https://github.com/awslabs/media-resource-manager/issues/84))
+
+### Security
+
+- The console uses `react-router` and `react-router-dom` 7.18.7.
+  ([#169](https://github.com/awslabs/media-resource-manager/pull/169))
+- The root `package-lock.json` pins the development dependency
+  `cross-spawn` at 7.1.2.
 
 ## [1.6.2] - 2026-11-29
 
@@ -940,7 +980,8 @@ client prompt.
 Earlier releases are listed on the
 [GitHub releases page](https://github.com/awslabs/media-resource-manager/releases).
 
-[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/awslabs/media-resource-manager/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/awslabs/media-resource-manager/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/awslabs/media-resource-manager/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/awslabs/media-resource-manager/compare/v1.5.0...v1.6.0
