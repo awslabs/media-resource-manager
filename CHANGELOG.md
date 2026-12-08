@@ -12,8 +12,51 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Added
+
+- Administrators can set the native client protocol for one workstation
+  (workstation details) or one user (user details): **Default**, **QUIC
+  (UDP)** or **TCP (WebSocket)**. An override wins over **Settings → Session
+  Management → Native client protocol**. When the workstation and the user
+  both have an override and they differ, TCP is used. With no override set,
+  connections use the Settings value as before, and an override stays as set
+  when the Settings value changes. `POST /dcv` `create-session` returns the
+  resolved `nativeClientTransport`, and the console builds the native client
+  link from it. The user setting is
+  `GET`/`PUT /users/{id}/native-client-transport`, and the workstation
+  setting is `nativeClientTransport` in `PUT /workstations/{id}`; both are
+  admin-only and accept `quic`, `websocket` or `null`.
+  ([#164](https://github.com/awslabs/media-resource-manager/pull/164),
+  [#138](https://github.com/awslabs/media-resource-manager/issues/138))
+- After the console opens a native client link over QUIC, it checks whether
+  a client connected to the session. When none has after about 20 seconds, it
+  shows "The DCV client didn't connect" with **Retry over TCP**, which opens
+  the same session over TCP, and short troubleshooting tips. The message
+  closes if the client connects later. The check uses the new `POST /dcv`
+  action `get-session-connections`, which returns the connection count of one
+  session on the caller's own workstation (owner or admin). For workstations
+  in a regional hub, the check runs after the hub's next **Update**; until
+  then the console shows no message, as before.
+  ([#166](https://github.com/awslabs/media-resource-manager/pull/166),
+  [#139](https://github.com/awslabs/media-resource-manager/issues/139))
+
 ### Fixed
 
+- The console checks every native client connect, QUIC and TCP, with the DCV
+  server's connection count (`get-session-connections`). A client that
+  connects shows nothing, also when macOS opens the client window behind the
+  browser. When no connection reaches the workstation after about 20 seconds,
+  the console shows one banner at the top of the page, "The DCV client didn't
+  connect to <workstation>", with **Download the DCV client**, **Connect in
+  browser** when browser sessions are on, and **Retry over TCP** for a QUIC
+  session. Troubleshooting tips sit behind **More help**. The banner can be
+  closed, and it closes by itself when the client connects within the next
+  40 seconds. When the check can't run, for example for a regional hub
+  before its next **Update**, the console shows nothing. The **DCV client
+  didn't open** dialog, which relied on the browser window losing focus, is
+  removed.
+  ([#170](https://github.com/awslabs/media-resource-manager/pull/170),
+  [#69](https://github.com/awslabs/media-resource-manager/issues/69))
 - DCV Session Manager setup finishes when the instance restarts during its
   first boot, for example when patch automation reboots it as soon as it
   registers with Systems Manager. The setup script

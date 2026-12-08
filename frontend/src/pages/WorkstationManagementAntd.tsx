@@ -52,7 +52,7 @@ import type { MenuProps } from 'antd';
 import AppLayoutAntd from '../components/AppLayoutAntd';
 import { getAuthToken, handleAuthError } from '../utils/auth';
 import { apiCall } from '../utils/api';
-import { nativeClientUrl, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
+import { nativeClientUrl, nativeConnectionCheck, openBrowserViewer, parseNativeClientTransport, DEFAULT_NATIVE_CLIENT_TRANSPORT } from '../utils/dcvClient';
 import { postCreateSession, sessionNameFor, STARTING_SESSION_MESSAGE } from '../utils/dcvViewer';
 import { useDcvClientPrompt } from '../components/DcvClientPrompt';
 import { useInstanceTypeCatalog } from '../hooks/useInstanceTypeCatalog';
@@ -136,7 +136,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
   const [loading, setLoading] = useState(true);
   const [browserSessionsEnabled, setBrowserSessionsEnabled] = useState(true);
   const [nativeClientTransport, setNativeClientTransport] = useState(DEFAULT_NATIVE_CLIENT_TRANSPORT);
-  const { connectWithClient, promptModal: dcvClientPromptModal } = useDcvClientPrompt(browserSessionsEnabled);
+  const { connectWithClient, banner: dcvClientBanner } = useDcvClientPrompt(browserSessionsEnabled);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showAssignModal, setShowAssignModal] = useState(false);
@@ -648,7 +648,12 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
       const sessionData = await response.json();
       if (sessionData.error) throw new Error(sessionData.error);
 
-      await connectWithClient(nativeClientUrl(sessionData, nativeClientTransport), instanceId);
+      await connectWithClient(
+        nativeClientUrl(sessionData, nativeClientTransport),
+        instanceId,
+        nativeConnectionCheck(sessionData, instanceId, nativeClientTransport),
+        workstations.find((ws) => ws.instanceId === instanceId)?.workstationName,
+      );
     } catch (error) {
       console.error('Error connecting to workstation:', error);
       setAlert({ type: 'error', message: `Failed to connect: ${(error as Error).message}` });
@@ -1952,6 +1957,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
             { title: 'Workstations' },
           ]}
         />
+        {dcvClientBanner}
 
         {/* Header with title and actions */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
@@ -2806,7 +2812,6 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
           />
         </Space>
       </Modal>
-      {dcvClientPromptModal}
     </AppLayoutAntd>
   );
 };

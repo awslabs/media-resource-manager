@@ -2,23 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Launch the Amazon DCV native client from a `dcv://` link and guess whether
- * it opened.
+ * Open the Amazon DCV native client from a `dcv://` link, and check with the
+ * DCV server whether it connected.
  *
- * Browsers don't tell a page whether an app handles a URL scheme. When the
- * client opens, the page becomes hidden (`visibilitychange`), or the browser
- * window loses focus (`blur`) and is still unfocused at the timeout. Otherwise
- * we report `not-detected`. That is a guess: a user who takes longer than the
- * timeout to answer the browser's "Open Amazon DCV?" prompt also gets
- * `not-detected`, so callers should word their UI as a question.
+ * Browsers don't tell a page whether an app handles a URL scheme, and focus
+ * events can't stand in for that: macOS can open the client behind the
+ * browser, so the page never blurs although the client connected (#69). The
+ * console asks the server for the session's connection count instead
+ * (`waitForNativeConnection`).
  */
 
 /** Official Amazon DCV client download page. */
 export const DCV_CLIENT_DOWNLOAD_URL = 'https://www.amazondcv.com/';
-
-export const DCV_LAUNCH_TIMEOUT_MS = 3500;
-
-export type DcvLaunchResult = 'launched' | 'not-detected';
 
 /**
  * - `top`: set `window.location.href`. Chromium (Chrome, Edge) hands an
@@ -65,6 +60,21 @@ export function parseNativeClientTransport(value: unknown): NativeClientTranspor
 export interface NativeClientUrls {
   connectionUrl?: string;
   quicConnectionUrl?: string;
+  /**
+   * The protocol resolved for this caller and workstation (#138): a set
+   * workstation or user override over the Settings value, and TCP when the
+   * two overrides differ.
+   * When present it wins over the `fallbackTransport` argument of `nativeClientUrl`.
+   */
+  nativeClientTransport?: unknown;
+}
+
+/** A workstation or user override: a protocol, or `null` for no override at that level. */
+export type NativeClientTransportOverride = NativeClientTransport | null;
+
+/** Read an override from an API response; anything unknown means no override. */
+export function parseNativeClientTransportOverride(value: unknown): NativeClientTransportOverride {
+  return value === 'quic' || value === 'websocket' ? value : null;
 }
 
 /**
@@ -76,12 +86,18 @@ export interface NativeClientUrls {
  *   over WebSocket on it.
  * - `transport=websocket`: connect over TCP and skip QUIC entirely (#47). This
  *   is the reliable choice when UDP is blocked.
+ *
+ * `fallbackTransport` is the Settings value from GET /settings. The session's own
+ * `nativeClientTransport`, resolved by POST /dcv, wins when present.
  */
 export function nativeClientUrl(
   session: NativeClientUrls,
-  transport: NativeClientTransport = DEFAULT_NATIVE_CLIENT_TRANSPORT,
+  fallbackTransport: NativeClientTransport = DEFAULT_NATIVE_CLIENT_TRANSPORT,
 ): string {
   const { connectionUrl, quicConnectionUrl } = session;
+  const transport = session.nativeClientTransport === undefined
+    ? fallbackTransport
+    : parseNativeClientTransport(session.nativeClientTransport);
   if (transport === 'websocket' || !quicConnectionUrl) {
     if (!connectionUrl) throw new Error('The session response has no connection URL');
     const url = toDcvClientUrl(connectionUrl);
@@ -90,6 +106,112 @@ export function nativeClientUrl(
   const webPort = connectionUrl ? new URL(connectionUrl).port : '';
   const url = toDcvClientUrl(quicConnectionUrl);
   return webPort ? withQueryParam(url, 'webPort', webPort) : url;
+}
+
+/*
+ * Did the native client connect? (#69, #139)
+ *
+ * After any native client link opens (QUIC or TCP), the console asks POST /dcv
+ * get-session-connections for the session's connection count. When no client
+ * has connected after about 20 seconds, it shows one hint: download the
+ * client, connect in the browser, and for a QUIC link Retry over TCP with the
+ * same session.
+ */
+
+/** Wait this long for a native client connection before showing the hint. */
+export const NATIVE_CONNECT_CHECK_MS = 20000;
+/** Keep checking this long after that, so the hint closes if the client connects late. */
+export const NATIVE_CONNECT_LATE_MS = 40000;
+/** Poll this often during the first `NATIVE_CONNECT_FAST_WINDOW_MS`, when most clients connect. */
+export const NATIVE_CONNECT_FAST_POLL_MS = 2000;
+export const NATIVE_CONNECT_FAST_WINDOW_MS = 10000;
+/** Poll this often after that. */
+export const NATIVE_CONNECT_POLL_MS = 4000;
+
+/** What the console needs to check a native client launch. */
+export interface NativeConnectionCheck {
+  serverId: string;
+  sessionId: string;
+  /** The same session as a TCP (`transport=websocket`) link. Only for a QUIC link, which can be retried over TCP. */
+  tcpUrl?: string;
+}
+
+/**
+ * The check for a create-session response, or undefined when the response
+ * lacks a session ID or the server ID is missing (then nothing is checked).
+ */
+export function nativeConnectionCheck(
+  session: NativeClientUrls & { sessionId?: unknown },
+  serverId: string | undefined,
+  fallbackTransport: NativeClientTransport = DEFAULT_NATIVE_CLIENT_TRANSPORT,
+): NativeConnectionCheck | undefined {
+  if (!serverId || typeof session.sessionId !== 'string' || !session.sessionId) return undefined;
+  const check: NativeConnectionCheck = { serverId, sessionId: session.sessionId };
+  const transport = session.nativeClientTransport === undefined
+    ? fallbackTransport
+    : parseNativeClientTransport(session.nativeClientTransport);
+  // nativeClientUrl opens the TCP URL when there is no QUIC URL, so only a
+  // link that really is QUIC gets Retry over TCP.
+  if (transport === 'quic' && session.quicConnectionUrl && session.connectionUrl) {
+    check.tcpUrl = nativeClientUrl({ ...session, nativeClientTransport: 'websocket' });
+  }
+  return check;
+}
+
+export type NativeConnectionResult = 'connected' | 'not-connected' | 'unknown';
+
+export interface WaitForNativeConnectionOptions {
+  timeoutMs?: number;
+  intervalMs?: number;
+  /** Poll every `fastIntervalMs` while less than `fastWindowMs` has passed. */
+  fastIntervalMs?: number;
+  fastWindowMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Poll the connection count until a client connects or `timeoutMs` passes.
+ * `not-connected` only when the last poll answered 0. `unknown` when that
+ * poll failed (for example a regional hub that hasn't been updated to the
+ * version with get-session-connections) or the wait was aborted, so the
+ * console only reports a failure it actually saw.
+ */
+export async function waitForNativeConnection(
+  getConnectionCount: () => Promise<number>,
+  {
+    timeoutMs = NATIVE_CONNECT_CHECK_MS,
+    intervalMs = NATIVE_CONNECT_POLL_MS,
+    fastIntervalMs = NATIVE_CONNECT_FAST_POLL_MS,
+    fastWindowMs = NATIVE_CONNECT_FAST_WINDOW_MS,
+    signal,
+  }: WaitForNativeConnectionOptions = {},
+): Promise<NativeConnectionResult> {
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  let lastAnswer: 'none' | 'zero' | 'failed' = 'none';
+  while (!signal?.aborted) {
+    const interval = Date.now() - start < fastWindowMs ? fastIntervalMs : intervalMs;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.min(interval, Math.max(0, deadline - Date.now())));
+      signal?.addEventListener('abort', done);
+    });
+    if (signal?.aborted) break;
+    try {
+      const count = await getConnectionCount();
+      if (count > 0) return 'connected';
+      lastAnswer = 'zero';
+    } catch {
+      // A failed poll proves nothing either way.
+      lastAnswer = 'failed';
+    }
+    if (Date.now() >= deadline) break;
+  }
+  return lastAnswer === 'zero' && !signal?.aborted ? 'not-connected' : 'unknown';
 }
 
 /** Add `name=value` to a URL's query, leaving the rest (the token) exactly as it is. */
@@ -120,66 +242,32 @@ export function openBrowserViewer(instanceId: string): void {
   window.open(browserViewerPath(instanceId), '_blank');
 }
 
-export interface LaunchDcvClientOptions {
-  timeoutMs?: number;
-  method?: DcvLaunchMethod;
-  /** Aborting stops detection at once: listeners, timer and iframe are removed and the result is `not-detected`. */
-  signal?: AbortSignal;
-}
+/**
+ * How long the hidden iframe stays in the page. Firefox may still be asking
+ * "Open Amazon DCV?" for it, so it isn't removed at once.
+ */
+export const DCV_LINK_IFRAME_MS = 3500;
 
-export function launchDcvClient(
+/**
+ * Open a `dcv://` link. The browser gives no result for a custom scheme, so
+ * this returns nothing; check the connection with `waitForNativeConnection`.
+ */
+export function openDcvClientLink(
   url: string,
-  { timeoutMs = DCV_LAUNCH_TIMEOUT_MS, method = defaultLaunchMethod(), signal }: LaunchDcvClientOptions = {},
-): Promise<DcvLaunchResult> {
-  if (signal?.aborted) return Promise.resolve('not-detected');
-  return new Promise((resolve) => {
-    let iframe: HTMLIFrameElement | null = null;
-    let settled = false;
-
-    const finish = (result: DcvLaunchResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timeoutId);
-      window.removeEventListener('blur', onBlur);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      signal?.removeEventListener('abort', onAbort);
-      iframe?.remove();
-      iframe = null;
-      resolve(result);
-    };
-    // A blur alone isn't proof: a browser or OS prompt, or a click into
-    // DevTools, blurs the window briefly and hands focus back. So a blur is
-    // only counted if the window still doesn't have focus at the deadline.
-    let blurred = false;
-    const onBlur = () => {
-      blurred = true;
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') finish('launched');
-    };
-
-    const onAbort = () => finish('not-detected');
-
-    window.addEventListener('blur', onBlur);
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    signal?.addEventListener('abort', onAbort);
-    const timeoutId = setTimeout(
-      () => finish(blurred && !document.hasFocus() ? 'launched' : 'not-detected'),
-      timeoutMs,
-    );
-
-    try {
-      if (method === 'iframe') {
-        iframe = document.createElement('iframe');
-        iframe.style.display = 'none';
-        document.body.appendChild(iframe);
-        iframe.src = url;
-      } else {
-        window.location.href = url;
-      }
-    } catch (error) {
-      console.error('Could not open the DCV client link:', error);
-      finish('not-detected');
+  { method = defaultLaunchMethod() }: { method?: DcvLaunchMethod } = {},
+): void {
+  try {
+    if (method === 'iframe') {
+      const iframe = document.createElement('iframe');
+      iframe.style.display = 'none';
+      document.body.appendChild(iframe);
+      iframe.src = url;
+      setTimeout(() => iframe.remove(), DCV_LINK_IFRAME_MS);
+    } else {
+      window.location.href = url;
     }
-  });
+  } catch (error) {
+    // The connection check still runs and shows the hint when nothing connects.
+    console.error('Could not open the DCV client link:', error);
+  }
 }
