@@ -1,6 +1,6 @@
 {
   "name": "media-resource-manager-frontend",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "description": "Frontend for Media Resource Manager Console",
   "scripts": {
     "dev": "vite",
