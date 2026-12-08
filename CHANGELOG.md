@@ -14,6 +14,31 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ### Added
 
+- Administrators can set the native client protocol for one workstation
+  (workstation details) or one user (user details): **Default**, **QUIC
+  (UDP)** or **TCP (WebSocket)**. An override wins over **Settings → Session
+  Management → Native client protocol**. When the workstation and the user
+  both have an override and they differ, TCP is used. With no override set,
+  connections use the Settings value as before, and an override stays as set
+  when the Settings value changes. `POST /dcv` `create-session` returns the
+  resolved `nativeClientTransport`, and the console builds the native client
+  link from it. The user setting is
+  `GET`/`PUT /users/{id}/native-client-transport`, and the workstation
+  setting is `nativeClientTransport` in `PUT /workstations/{id}`; both are
+  admin-only and accept `quic`, `websocket` or `null`.
+  ([#164](https://github.com/awslabs/media-resource-manager/pull/164),
+  [#138](https://github.com/awslabs/media-resource-manager/issues/138))
+- After the console opens a native client link over QUIC, it checks whether
+  a client connected to the session. When none has after about 20 seconds, it
+  shows "The DCV client didn't connect" with **Retry over TCP**, which opens
+  the same session over TCP, and short troubleshooting tips. The message
+  closes if the client connects later. The check uses the new `POST /dcv`
+  action `get-session-connections`, which returns the connection count of one
+  session on the caller's own workstation (owner or admin). For workstations
+  in a regional hub, the check runs after the hub's next **Update**; until
+  then the console shows no message, as before.
+  ([#166](https://github.com/awslabs/media-resource-manager/pull/166),
+  [#139](https://github.com/awslabs/media-resource-manager/issues/139))
 - `scripts/upgrade.sh <tag>` upgrades an installation with one command, in
   CloudShell or a local shell, with the caller's own credentials. It finds
   the pipeline stack (or a `deploy.sh` clone with `--clone`), reads the
@@ -34,6 +59,44 @@ upgrade to that version; a version without it needs only a redeploy.
   `scripts/release-metadata.js`.
   ([#165](https://github.com/awslabs/media-resource-manager/pull/165),
   [#140](https://github.com/awslabs/media-resource-manager/issues/140))
+
+### Fixed
+
+- The console checks every native client connect, QUIC and TCP, with the DCV
+  server's connection count (`get-session-connections`). A client that
+  connects shows nothing, also when macOS opens the client window behind the
+  browser. When no connection reaches the workstation after about 20 seconds,
+  the console shows one banner at the top of the page, "The DCV client didn't
+  connect to <workstation>", with **Download the DCV client**, **Connect in
+  browser** when browser sessions are on, and **Retry over TCP** for a QUIC
+  session. Troubleshooting tips sit behind **More help**. The banner can be
+  closed, and it closes by itself when the client connects within the next
+  40 seconds. When the check can't run, for example for a regional hub
+  before its next **Update**, the console shows nothing. The **DCV client
+  didn't open** dialog, which relied on the browser window losing focus, is
+  removed.
+  ([#170](https://github.com/awslabs/media-resource-manager/pull/170),
+  [#69](https://github.com/awslabs/media-resource-manager/issues/69))
+- DCV Session Manager setup finishes when the instance restarts during its
+  first boot, for example when patch automation reboots it as soon as it
+  registers with Systems Manager. The setup script
+  (`user-data/session-manager-install.sh`) copies itself to cloud-init's
+  per-boot folder and runs again on each boot until it has stored the API
+  client parameters, then writes a done marker and stops running. A rerun
+  reuses the API client it already registered, which it keeps in a
+  root-only file (mode 0600) until the parameters are stored, then deletes.
+  The broker is enabled only when setup has finished. A failed download,
+  package install, broker start, registration or parameter write stops
+  setup with an `ERROR` line in `/var/log/dcv-session-manager-install.log`
+  and stops the broker. The Session Manager Auto Scaling groups in the
+  primary stack and the hub template use ELB health checks with a 1,800 s
+  grace period, so they replace an instance whose setup failed. Before, a
+  restart during setup left the API client parameters missing, and creating
+  a workstation failed at the DCV readiness step. A running Session Manager
+  isn't replaced on upgrade; new instances get the change. Regional hubs
+  get it when you **Update** them.
+  ([#161](https://github.com/awslabs/media-resource-manager/pull/161),
+  [#84](https://github.com/awslabs/media-resource-manager/issues/84))
 
 ## [1.6.2] - 2026-11-29
 

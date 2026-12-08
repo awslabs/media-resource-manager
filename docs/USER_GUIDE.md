@@ -135,6 +135,30 @@ Once your workstation is running:
 - Connects with QUIC (UDP) by default. If a firewall or security agent blocks
   UDP, an administrator can set **Settings → Session Management → Native client
   protocol** to **TCP (WebSocket)**.
+- An administrator can also choose the protocol for one workstation or one
+  user, so only the connections that need TCP give up QUIC:
+  - **Workstation** (workstation details → General → **Native client
+    protocol**): for a workstation whose own software, such as a security
+    agent or host firewall, drops UDP. It applies to everyone who connects to
+    that workstation.
+  - **User** (user details → User Information → **Native client protocol**):
+    for a user on a network that blocks UDP/QUIC. It applies to every
+    workstation that user connects to.
+
+  A workstation or user override wins over the Settings value. When both are
+  set and differ, TCP is used. When neither is set, the Settings value
+  applies. **Default** means no override at that level, and an override stays
+  as set when the Settings value changes. Native client links only: browser
+  sessions always use TCP.
+- After **Connect**, the console asks the DCV server whether the client
+  connected. If no connection arrives within about 20 seconds, a banner at the
+  top of the page says **The DCV client didn't connect to** the workstation,
+  with **Download the DCV client** and, when browser sessions are on,
+  **Connect in browser**. For a QUIC connection it also offers **Retry over
+  TCP**, which opens the same session over TCP port 8443. **More help** shows
+  troubleshooting tips. The banner closes by itself if the client connects
+  later. If TCP works every time, ask an administrator to set the workstation
+  or your user to TCP.
 
 ### Stopping a Workstation
 

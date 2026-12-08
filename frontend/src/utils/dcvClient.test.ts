@@ -2,156 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Unit tests for the DCV client launcher (issue #69). jsdom can't open a
- * `dcv://` link, so these drive the detection with synthetic blur and
- * visibilitychange events and fake timers.
+ * Unit tests for the DCV client link helpers and the native client
+ * connection check (#69, #139).
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
-  DCV_LAUNCH_TIMEOUT_MS,
+  DCV_LINK_IFRAME_MS,
   defaultLaunchMethod,
-  launchDcvClient,
+  openDcvClientLink,
   toDcvClientUrl,
   nativeClientUrl,
   parseNativeClientTransport,
+  parseNativeClientTransportOverride,
+  nativeConnectionCheck,
+  waitForNativeConnection,
+  NATIVE_CONNECT_CHECK_MS,
+  NATIVE_CONNECT_FAST_POLL_MS,
+  NATIVE_CONNECT_FAST_WINDOW_MS,
+  NATIVE_CONNECT_POLL_MS,
   browserViewerPath,
   openBrowserViewer,
 } from './dcvClient';
 
 const LINK = 'dcv://workstation.example.com:8444/?authToken=test#session';
 
-function setVisibility(state: 'visible' | 'hidden') {
-  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => state });
-}
-
-/** The window loses focus to another app (the DCV client) and stays unfocused. */
-function blurAway() {
-  vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-  window.dispatchEvent(new Event('blur'));
-}
-
-describe('launchDcvClient', () => {
-  let addWindow: ReturnType<typeof vi.spyOn>;
-  let removeWindow: ReturnType<typeof vi.spyOn>;
-  let addDocument: ReturnType<typeof vi.spyOn>;
-  let removeDocument: ReturnType<typeof vi.spyOn>;
-
-  beforeEach(() => {
-    vi.useFakeTimers();
-    setVisibility('visible');
-    addWindow = vi.spyOn(window, 'addEventListener');
-    removeWindow = vi.spyOn(window, 'removeEventListener');
-    addDocument = vi.spyOn(document, 'addEventListener');
-    removeDocument = vi.spyOn(document, 'removeEventListener');
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-    document.body.innerHTML = '';
-  });
-
-  /** Every listener the launcher added has been removed again. */
-  function expectListenersRemoved() {
-    const blur = addWindow.mock.calls.find((call: unknown[]) => call[0] === 'blur');
-    const visibility = addDocument.mock.calls.find((call: unknown[]) => call[0] === 'visibilitychange');
-    expect(blur).toBeDefined();
-    expect(visibility).toBeDefined();
-    expect(removeWindow).toHaveBeenCalledWith('blur', blur![1]);
-    expect(removeDocument).toHaveBeenCalledWith('visibilitychange', visibility![1]);
-  }
-
-  it('opens the link in a hidden iframe and reports launched when the window loses focus and stays unfocused', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-
-    const iframe = document.querySelector('iframe');
-    expect(iframe).not.toBeNull();
-    expect(iframe!.style.display).toBe('none');
-    expect(iframe!.getAttribute('src')).toBe(LINK);
-
-    blurAway();
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
-    await expect(result).resolves.toBe('launched');
-    expect(document.querySelector('iframe')).toBeNull();
-    expectListenersRemoved();
-  });
-
-  it('reports launched when the page becomes hidden', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-
-    setVisibility('hidden');
-    document.dispatchEvent(new Event('visibilitychange'));
-    await expect(result).resolves.toBe('launched');
-    expect(document.querySelector('iframe')).toBeNull();
-    expectListenersRemoved();
-  });
-
-  it('does not count a blur that hands focus back (a prompt or DevTools) as a launch', async () => {
-    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    const result = launchDcvClient(LINK, { method: 'top' });
-
-    window.dispatchEvent(new Event('blur'));
-    window.dispatchEvent(new Event('focus'));
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
-    await expect(result).resolves.toBe('not-detected');
-    expectListenersRemoved();
-  });
-
-  it('ignores a visibilitychange that leaves the page visible', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-
-    document.dispatchEvent(new Event('visibilitychange'));
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
-    await expect(result).resolves.toBe('not-detected');
-  });
-
-  it('reports not-detected after about 3.5 seconds with no blur, and cleans up', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-    let settled = false;
-    result.then(() => (settled = true));
-
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS - 1);
-    await Promise.resolve();
-    expect(settled).toBe(false);
-    expect(document.querySelector('iframe')).not.toBeNull();
-
-    vi.advanceTimersByTime(1);
-    await expect(result).resolves.toBe('not-detected');
-    expect(document.querySelector('iframe')).toBeNull();
-    expectListenersRemoved();
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('settles once: a hidden page after the timeout does not change the result', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
-    setVisibility('hidden');
-    document.dispatchEvent(new Event('visibilitychange'));
-    await expect(result).resolves.toBe('not-detected');
-  });
-
-  it('clears the timeout when the page becomes hidden', async () => {
-    const result = launchDcvClient(LINK, { method: 'iframe' });
-    setVisibility('hidden');
-    document.dispatchEvent(new Event('visibilitychange'));
-    await result;
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it('uses a top-level navigation by default outside Firefox, with no iframe', async () => {
-    // jsdom prints "Not implemented: navigation" for the dcv:// link; the
-    // launcher must still run its detection and clean up.
-    const result = launchDcvClient(LINK, { method: 'top' });
-    expect(document.querySelector('iframe')).toBeNull();
-
-    blurAway();
-    vi.advanceTimersByTime(DCV_LAUNCH_TIMEOUT_MS);
-    await expect(result).resolves.toBe('launched');
-    expectListenersRemoved();
-  });
-});
-
-describe('launchDcvClient abort', () => {
+describe('openDcvClientLink', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {
     vi.useRealTimers();
@@ -159,26 +34,28 @@ describe('launchDcvClient abort', () => {
     document.body.innerHTML = '';
   });
 
-  it('stops at once when aborted: not-detected, iframe, listeners and timer removed', async () => {
-    const removeWindow = vi.spyOn(window, 'removeEventListener');
-    const removeDocument = vi.spyOn(document, 'removeEventListener');
-    const controller = new AbortController();
-    const result = launchDcvClient(LINK, { method: 'iframe', signal: controller.signal });
-    expect(document.querySelector('iframe')).not.toBeNull();
+  it('opens the link in a hidden iframe and removes it after a few seconds', () => {
+    openDcvClientLink(LINK, { method: 'iframe' });
+    const iframe = document.querySelector('iframe');
+    expect(iframe).not.toBeNull();
+    expect(iframe!.style.display).toBe('none');
+    expect(iframe!.getAttribute('src')).toBe(LINK);
 
-    controller.abort();
-    await expect(result).resolves.toBe('not-detected');
+    vi.advanceTimersByTime(DCV_LINK_IFRAME_MS - 1);
+    expect(document.querySelector('iframe')).not.toBeNull();
+    vi.advanceTimersByTime(1);
     expect(document.querySelector('iframe')).toBeNull();
-    expect(removeWindow).toHaveBeenCalledWith('blur', expect.any(Function));
-    expect(removeDocument).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('does not open the link when the signal is already aborted', async () => {
-    const controller = new AbortController();
-    controller.abort();
-    await expect(launchDcvClient(LINK, { method: 'iframe', signal: controller.signal })).resolves.toBe('not-detected');
+  it('uses a top-level navigation with no iframe, and listens for no focus events', () => {
+    // jsdom prints "Not implemented: navigation" for the dcv:// link.
+    const addWindow = vi.spyOn(window, 'addEventListener');
+    const addDocument = vi.spyOn(document, 'addEventListener');
+    openDcvClientLink(LINK, { method: 'top' });
     expect(document.querySelector('iframe')).toBeNull();
+    expect(addWindow).not.toHaveBeenCalledWith('blur', expect.anything());
+    expect(addDocument).not.toHaveBeenCalledWith('visibilitychange', expect.anything());
     expect(vi.getTimerCount()).toBe(0);
   });
 });
@@ -232,6 +109,136 @@ describe('nativeClientUrl', () => {
   it('throws when the response has no usable URL', () => {
     expect(() => nativeClientUrl({})).toThrow(/no connection URL/);
     expect(() => nativeClientUrl({ quicConnectionUrl: session.quicConnectionUrl }, 'websocket')).toThrow(/no connection URL/);
+  });
+
+  describe('with the protocol POST /dcv resolved (#138)', () => {
+    const tcp = 'dcv://gw.example.com:8443/?authToken=t&transport=websocket#s';
+    const quic = 'dcv://gw.example.com:8444/?authToken=t&webPort=8443#s';
+
+    it('connects over TCP when an override resolved to websocket, though Settings say QUIC', () => {
+      expect(nativeClientUrl({ ...session, nativeClientTransport: 'websocket' }, 'quic')).toBe(tcp);
+    });
+
+    it('connects over QUIC when an override resolved to quic, though Settings say TCP', () => {
+      expect(nativeClientUrl({ ...session, nativeClientTransport: 'quic' }, 'websocket')).toBe(quic);
+    });
+
+    it('uses the Settings value when the response has no resolved protocol', () => {
+      expect(nativeClientUrl(session, 'websocket')).toBe(tcp);
+      expect(nativeClientUrl(session, 'quic')).toBe(quic);
+    });
+
+    it('treats an unknown resolved value as QUIC, like GET /settings', () => {
+      expect(nativeClientUrl({ ...session, nativeClientTransport: 'tcp' }, 'websocket')).toBe(quic);
+    });
+  });
+});
+
+describe('nativeConnectionCheck (#139)', () => {
+  const session = {
+    sessionId: 's',
+    connectionUrl: 'https://gw.example.com:8443/?authToken=t#s',
+    quicConnectionUrl: 'https://gw.example.com:8444/?authToken=t#s',
+  };
+
+  it('checks a QUIC link and retries the same session over TCP', () => {
+    expect(nativeConnectionCheck(session, 'i-1', 'quic')).toEqual({
+      serverId: 'i-1',
+      sessionId: 's',
+      tcpUrl: 'dcv://gw.example.com:8443/?authToken=t&transport=websocket#s',
+    });
+    expect(nativeConnectionCheck({ ...session, nativeClientTransport: 'quic' }, 'i-1', 'websocket')?.sessionId).toBe('s');
+  });
+
+  it('checks a TCP link too (#69), with nothing to retry', () => {
+    const tcpOnly = { serverId: 'i-1', sessionId: 's' };
+    expect(nativeConnectionCheck(session, 'i-1', 'websocket')).toEqual(tcpOnly);
+    expect(nativeConnectionCheck({ ...session, nativeClientTransport: 'websocket' }, 'i-1', 'quic')).toEqual(tcpOnly);
+    // No QUIC URL: nativeClientUrl opens the TCP URL, so there is no retry.
+    expect(nativeConnectionCheck({ ...session, quicConnectionUrl: undefined }, 'i-1')).toEqual(tcpOnly);
+  });
+
+  it('checks nothing without a session ID or server ID', () => {
+    expect(nativeConnectionCheck({ ...session, sessionId: undefined }, 'i-1')).toBeUndefined();
+    expect(nativeConnectionCheck({ ...session, sessionId: '' }, 'i-1')).toBeUndefined();
+    expect(nativeConnectionCheck(session, undefined)).toBeUndefined();
+  });
+});
+
+describe('waitForNativeConnection (#69, #139)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  async function run(counts: Array<number | Error>, timeoutMs = NATIVE_CONNECT_CHECK_MS, signal?: AbortSignal) {
+    const times: number[] = [];
+    const start = Date.now();
+    const get = vi.fn(async () => {
+      times.push(Date.now() - start);
+      const next = counts.length > 1 ? counts.shift()! : counts[0];
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    const done = waitForNativeConnection(get, { timeoutMs, signal });
+    await vi.advanceTimersByTimeAsync(timeoutMs + 1000);
+    return { result: await done, calls: get.mock.calls.length, times };
+  }
+
+  it('polls every 2 s for the first 10 s, then every 4 s, up to the 20 s deadline', async () => {
+    expect(NATIVE_CONNECT_FAST_POLL_MS).toBe(2000);
+    expect(NATIVE_CONNECT_FAST_WINDOW_MS).toBe(10000);
+    expect(NATIVE_CONNECT_POLL_MS).toBe(4000);
+    expect(NATIVE_CONNECT_CHECK_MS).toBe(20000);
+    const { times } = await run([0]);
+    expect(times).toEqual([2000, 4000, 6000, 8000, 10000, 14000, 18000, 20000]);
+  });
+
+  it('is connected as soon as a poll sees a connection', async () => {
+    expect(await run([0, 1])).toMatchObject({ result: 'connected', calls: 2 });
+  });
+
+  it('is not-connected when every poll answers 0 until the deadline', async () => {
+    expect(await run([0])).toMatchObject({ result: 'not-connected', calls: 8 });
+  });
+
+  it('is not-connected when early polls fail and the last answers 0', async () => {
+    expect((await run([new Error('500'), 0])).result).toBe('not-connected');
+  });
+
+  it('is unknown when the last poll fails, though earlier ones answered 0', async () => {
+    expect((await run([0, 0, 0, new Error('502')])).result).toBe('unknown');
+  });
+
+  it('is unknown when no poll gets an answer', async () => {
+    expect((await run([new Error('400 Unknown action')])).result).toBe('unknown');
+  });
+
+  it('polls at the slow interval only when the fast window is 0 (the late check)', async () => {
+    const get = vi.fn(async () => 0);
+    const done = waitForNativeConnection(get, { timeoutMs: 12000, fastWindowMs: 0 });
+    await vi.advanceTimersByTimeAsync(13000);
+    expect(await done).toBe('not-connected');
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it('is unknown and stops polling when aborted', async () => {
+    const controller = new AbortController();
+    const get = vi.fn(async () => 0);
+    const done = waitForNativeConnection(get, { signal: controller.signal });
+    await vi.advanceTimersByTimeAsync(2000);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(await done).toBe('unknown');
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('parseNativeClientTransportOverride', () => {
+  it('keeps quic and websocket and maps anything else to no override', () => {
+    expect(parseNativeClientTransportOverride('websocket')).toBe('websocket');
+    expect(parseNativeClientTransportOverride('quic')).toBe('quic');
+    expect(parseNativeClientTransportOverride(null)).toBeNull();
+    expect(parseNativeClientTransportOverride(undefined)).toBeNull();
+    expect(parseNativeClientTransportOverride('tcp')).toBeNull();
   });
 });
 
