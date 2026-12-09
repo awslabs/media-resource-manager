@@ -2,6 +2,15 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "version": "1.7.1",
+      "pipelineTemplateChanged": false,
+      "hubUpdate": false,
+      "hubFingerprint": "6574a02237442ced",
+      "sessionsDisconnect": false,
+      "adminAction": true,
+      "notes": "No hub Update is needed; redeploy. After the upgrade, review CloudTrail TerminateInstances events in the primary Region whose caller is the <acronym>-workstation-api role session, and check that the workstation list matches your EC2 instances."
+    },
+    {
       "version": "1.7.0",
       "pipelineTemplateChanged": false,
       "hubUpdate": true,
