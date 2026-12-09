@@ -12,6 +12,44 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-09
+
+Changes how the `<acronym>-workstation-api` function routes requests and
+checks access. The pipeline template and the regional hub code are the same
+as in 1.7.0, so the upgrade is a rebuild and regional hubs don't need an
+**Update**.
+
+### Upgrade steps
+
+- **Pipeline template changed: no.** Take the
+  [quick path](docs/UPGRADING.md#quick-path): set `GitBranch` to the new tag,
+  or start a build when `GitBranch` is `main`.
+- Regional hubs don't need an **Update**. The regional hub code fingerprint
+  (`lib/regional-hub-version.ts`) is the same as in 1.7.0
+  (`6574a02237442ced`), so **Regions** doesn't offer one after the deploy.
+- The deploy doesn't replace the DCV Connection Gateways, so DCV sessions
+  stay connected.
+- After the upgrade, review AWS CloudTrail `TerminateInstances` events in
+  the primary Region whose caller is the role session of the
+  `<acronym>-workstation-api` function (for example `mrm-workstation-api`),
+  and check that the workstation list in the console matches your EC2
+  instances.
+
+### Security
+
+- The `<acronym>-workstation-api` function serves only the routes API
+  Gateway sends it (Keep Alive, settings, instance types and domains) and
+  matches each request on its exact method and path. Any other request
+  returns 404. The function applies the administrator check before it runs
+  a route's handler: every route except Keep Alive, `GET /settings`,
+  `GET /settings/instance-types` and `GET /instance-types/catalog` needs an
+  administrator. A Keep Alive set or cancel request for a workstation that
+  isn't assigned to the caller returns the same 404 as an unknown
+  workstation (before, 403). Unused workstation handlers are removed from
+  this function; `<acronym>-workstation-manager` serves the workstation
+  routes. The function is packaged with the shared Lambda code, so its
+  handler is `workstation-api/index.handler`.
+
 ## [1.7.0] - 2026-12-08
 
 Adds a native client protocol override for one workstation or one user, a
@@ -980,7 +1018,8 @@ client prompt.
 Earlier releases are listed on the
 [GitHub releases page](https://github.com/awslabs/media-resource-manager/releases).
 
-[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/awslabs/media-resource-manager/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/awslabs/media-resource-manager/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/awslabs/media-resource-manager/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/awslabs/media-resource-manager/compare/v1.6.0...v1.6.1

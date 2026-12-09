@@ -487,9 +487,8 @@ export class ApiStack extends cdk.Stack {
     const mainLambdaFunction = new lambda.Function(this, 'MainLambdaFunction', {
       functionName: `${props.acronym.toLowerCase()}-workstation-api`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
+      ...lambdaCodeWithShared('workstation-api'),
       description: 'Main lambda function - external file',
-      code: lambda.Code.fromAsset('lambda/workstation-api'),
       environmentEncryption: props.dataEncryptionKey,
       environment: lambdaEnvironment,
       role: lambdaRole,
