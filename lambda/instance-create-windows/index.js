@@ -188,17 +188,18 @@ exports.handler = async (event) => {
         }
     }
 
-    // Fallback to Windows Server 2022 Base for default AMI
-    if (!pipelineName) {
-        pipelineName = 'Windows Server 2022 Base';
-    }
-
     // Get AMI minimum volume size to ensure we don't create a volume smaller than the snapshot
     let amiMinVolumeSize = 100;
     try {
         const describeResult = await ec2.send(new DescribeImagesCommand({ ImageIds: [effectiveAmiId] }));
         const image = describeResult.Images?.[0];
         if (image) {
+            // "(Latest)" AWS AMIs from SSM are in neither table: name them from
+            // the AMI, e.g. Windows_Server-2025-English-Full-Base-... (#175)
+            const version = !pipelineName && image.Name?.match(/^Windows_Server-(\d{4})-/);
+            if (version) {
+                pipelineName = `Windows Server ${version[1]}${image.Name.includes('-Base-') ? ' Base' : ''}`;
+            }
             const rootDevice = image.BlockDeviceMappings?.find(
                 bdm => bdm.DeviceName === image.RootDeviceName || bdm.DeviceName === '/dev/sda1'
             );
@@ -208,6 +209,11 @@ exports.handler = async (event) => {
             }
         }
     } catch (e) { console.warn('Failed to get AMI details from EC2:', e.message); }
+
+    // Fallback to Windows Server 2022 Base for default AMI
+    if (!pipelineName) {
+        pipelineName = 'Windows Server 2022 Base';
+    }
 
     const effectiveVolumeSize = Math.max(rootVolumeSize || 100, amiMinVolumeSize);
     console.log(`Requested: ${rootVolumeSize}GB, AMI minimum: ${amiMinVolumeSize}GB, Using: ${effectiveVolumeSize}GB`);
