@@ -12,6 +12,13 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Fixed
+
+- A Windows workstation created from a **(Latest)** Windows Server image is
+  named for that image's version, for example `windows-server-2025-base-0001`
+  for Windows Server 2025
+  ([#175](https://github.com/awslabs/media-resource-manager/issues/175)).
+
 ## [1.7.1] - 2026-12-09
 
 Changes how the `<acronym>-workstation-api` function routes requests and
