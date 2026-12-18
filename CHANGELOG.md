@@ -267,6 +267,13 @@ connected.
   **Broker API credentials** card to administrators, with the last
   rotation in each Region and a **Rotate broker credentials** button that
   rotates every Region now.
+- `scripts/check-hosted-template.sh` compares the template behind the README
+  **Launch Stack** buttons with `scripts/deploy-pipeline.yaml` and prints
+  `MATCH` or `MISMATCH` with both SHA-256 values. `scripts/release.sh` says
+  when a release changed the pipeline template and the hosted copy needs an
+  upload, and `releases.json` records each release's
+  `pipelineTemplateSha256`. See
+  [Versioning and Releases](docs/DEVELOPMENT.md#versioning-and-releases).
 
 ### Fixed
 

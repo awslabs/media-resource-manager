@@ -4,6 +4,7 @@
     {
       "version": "1.8.0",
       "pipelineTemplateChanged": false,
+      "pipelineTemplateSha256": "90de8b9cadb417e5df06a2426b3f21d16794b66d9f3281c9d6327987793907ab",
       "hubUpdate": true,
       "hubFingerprint": "f93d694ac8457a5d",
       "sessionsDisconnect": false,

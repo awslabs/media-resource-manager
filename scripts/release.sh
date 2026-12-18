@@ -44,6 +44,12 @@ if ! node scripts/release-metadata.js "$NEW_VERSION"; then
   exit 1
 fi
 
+# Whether the template behind the README Launch Stack button needs an upload
+read -r TEMPLATE_CHANGED TEMPLATE_SHA < <(node -e "
+const r = require('./releases.json').releases.find(x => x.version === process.argv[1]);
+console.log(r.pipelineTemplateChanged + ' ' + r.pipelineTemplateSha256);
+" "$NEW_VERSION")
+
 # Commit and tag
 git add package.json package-lock.json frontend/package.json frontend/package-lock.json releases.json
 git commit -m "release: v${NEW_VERSION}"
@@ -55,3 +61,12 @@ echo ""
 echo "To publish the release:"
 echo "  git push origin main --tags"
 echo "  Then create a GitHub Release from tag v${NEW_VERSION}"
+echo ""
+if [ "$TEMPLATE_CHANGED" = "true" ]; then
+  echo "⚠  scripts/deploy-pipeline.yaml changed since the previous release."
+  echo "  Upload scripts/deploy-pipeline.yaml (sha256 ${TEMPLATE_SHA}) to the hosted"
+  echo "  Launch Stack location, then run scripts/check-hosted-template.sh"
+else
+  echo "scripts/deploy-pipeline.yaml is unchanged since the previous release."
+  echo "  Run scripts/check-hosted-template.sh to confirm the hosted Launch Stack template matches."
+fi

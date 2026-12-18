@@ -130,6 +130,8 @@ distribution, and the API Gateway endpoint):
 5. When complete, find your application URL in the CodeBuild logs or SSM Parameter Store
 
 > **Note**: The template clones this repository, installs dependencies, and runs `deploy.sh` automatically. Configuration is persisted in SSM Parameter Store so subsequent builds are idempotent.
+>
+> The button's hosted template is a copy of [`scripts/deploy-pipeline.yaml`](scripts/deploy-pipeline.yaml), updated with each release that changes it.
 
 ### Local Deployment (for developers)
 
