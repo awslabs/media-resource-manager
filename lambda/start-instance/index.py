@@ -26,6 +26,30 @@ def resolve_join_domain(workstation, platform):
     return os.environ.get('DEFAULT_WINDOWS_JOIN_DOMAIN', 'false') == 'true'
 
 
+def request_pending_logon_script(workstation, instance_id, workstation_region):
+    """A regional hub workstation whose SMB mount secret was rewritten while
+    it was stopped (smbScriptPending) gets its current logon script at this
+    start: the SMB mount manager waits for the SSM agent, sends the script and
+    clears the flag. In the primary Region ec2-state-handler does this when
+    the instance reaches running; EC2 events of hub Regions don't reach it.
+    """
+    function_name = os.environ.get('SMB_MOUNT_MANAGER_FUNCTION')
+    if not function_name or workstation.get('smbScriptPending') is not True:
+        return
+    if workstation_region == os.environ.get('AWS_REGION'):
+        return
+    try:
+        boto3.client('lambda').invoke(
+            FunctionName=function_name,
+            InvocationType='Event',
+            Payload=json.dumps({'action': 'refreshPending', 'instanceId': instance_id}),
+        )
+        print(f"Pending logon script requested for {instance_id}")
+    except Exception as e:
+        # The start goes on; the flag stays set for the next start.
+        print(f"Could not request the pending logon script for {instance_id}: {type(e).__name__}")
+
+
 def handler(event, context):
     instance_id = event['instanceId']
     
@@ -60,6 +84,8 @@ def handler(event, context):
                 ':updatedAt': current_time
             }
         )
+
+        request_pending_logon_script(workstation, instance_id, workstation_region)
         
         return {
             **event,

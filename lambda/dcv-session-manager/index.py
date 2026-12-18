@@ -102,6 +102,43 @@ def invoke_regional_lambda(region, event):
     
     return response_payload
 
+IDENTITY_CENTER_PREFIX = 'IdentityCenter_'
+
+
+def is_assignee(assigned_user_id, caller_username, caller_federated):
+    """True when the workstation is assigned to the caller.
+
+    The whole ids are compared, ignoring case. A federated Identity Center
+    sign-in (IdentityCenter_<email>) also matches the bare <email> that the
+    Identity Center sync assigns before the first sign-in. Same rule as
+    isAssignee in lambda/shared/authz.js (a hub builds this Lambda from its
+    own folder, so it can't load that file).
+    """
+    if not isinstance(assigned_user_id, str) or not assigned_user_id:
+        return False
+    if not isinstance(caller_username, str) or not caller_username:
+        return False
+    assigned = assigned_user_id.lower()
+    ids = [caller_username]
+    if (caller_federated and caller_username.startswith(IDENTITY_CENTER_PREFIX)
+            and len(caller_username) > len(IDENTITY_CENTER_PREFIX)):
+        ids.append(caller_username[len(IDENTITY_CENTER_PREFIX):])
+    return any(i.lower() == assigned for i in ids)
+
+
+def session_name_for(authorizer_ctx):
+    """The session label for a caller: their name, else the part of their
+    email before the @, else 'User'. The same as sessionNameFor in the
+    frontend (frontend/src/utils/dcvViewer.ts)."""
+    first = authorizer_ctx.get('firstName') or ''
+    last = authorizer_ctx.get('lastName') or ''
+    name = f"{first} {last}".strip()
+    if name:
+        return name
+    email = authorizer_ctx.get('email') or ''
+    return email.split('@')[0] or 'User'
+
+
 def get_default_session_owner(server_id):
     """Get the default session owner based on workstation platform and distro.
     
@@ -502,24 +539,10 @@ def lambda_handler(event, context):
     authorizer_ctx = (event.get('requestContext') or {}).get('authorizer') or {}
     caller_username = authorizer_ctx.get('username')
     caller_is_admin = authorizer_ctx.get('isAdmin') == 'true'
+    caller_federated = authorizer_ctx.get('federated') in ('true', True)
 
     if not caller_username:
         return _unauthorized('Missing authorizer context')
-
-    def _normalize_user_id(uid):
-        # Match workstation-api normalizeUserId: strip common IdP prefixes and
-        # any @domain, then lowercase. This keeps ownership checks aligned
-        # with how workstation-manager and workstation-api compare ids.
-        if not uid:
-            return ''
-        normalized = uid
-        for prefix in ('IdentityCenter_', 'Okta_', 'SAML_', 'AzureAD_', 'AmazonFederate_'):
-            if normalized.startswith(prefix):
-                normalized = normalized[len(prefix):]
-                break
-        if '@' in normalized:
-            normalized = normalized.split('@', 1)[0]
-        return normalized.lower()
 
     try:
         body = json.loads(event.get('body', '{}'))
@@ -559,10 +582,21 @@ def lambda_handler(event, context):
                 if not ws_item:
                     return _forbidden('Access denied')
                 assigned = ws_item.get('assignedUserId')
-                if _normalize_user_id(assigned) != _normalize_user_id(caller_username):
+                if not is_assignee(assigned, caller_username, caller_federated):
                     return _forbidden(
                         'Access denied. You may only connect to workstations assigned to you.'
                     )
+                if action == 'create-session':
+                    # The session owner is the workstation's default OS user
+                    # and the label is the caller's name, whatever the
+                    # request says. The event is rewritten too, so a hub's
+                    # copy gets the same values.
+                    owner = None
+                    session_name = session_name_for(authorizer_ctx)
+                    body.pop('owner', None)
+                    body.pop('sessionId', None)
+                    body['sessionName'] = session_name
+                    event = {**event, 'body': json.dumps(body)}
             if action == 'get-session-connections' and not (
                     isinstance(session_id, str) and SESSION_ID_PATTERN.match(session_id)):
                 return {
@@ -955,7 +989,7 @@ def lambda_handler(event, context):
                     try:
                         print(f"Attempt {attempt + 1}: Getting connection data...")
                         connection_request = urllib.request.Request(
-                            f"{base_url}/sessionConnectionData/{created_session_id}/{session_owner}",
+                            f"{base_url}/sessionConnectionData/{created_session_id}/{urllib.parse.quote(session_owner, safe='')}",
                             headers={
                                 'Authorization': f'Bearer {access_token}',
                                 'Content-Type': 'application/json'
@@ -1034,7 +1068,7 @@ def lambda_handler(event, context):
                         try:
                             print(f"Fresh session attempt {attempt + 1}: Getting connection data...")
                             connection_request = urllib.request.Request(
-                                f"{base_url}/sessionConnectionData/{created_session_id}/{session_owner}",
+                                f"{base_url}/sessionConnectionData/{created_session_id}/{urllib.parse.quote(session_owner, safe='')}",
                                 headers={
                                     'Authorization': f'Bearer {access_token}',
                                     'Content-Type': 'application/json'

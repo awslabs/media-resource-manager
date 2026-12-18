@@ -10,7 +10,7 @@ const { DirectoryServiceClient, DescribeDirectoriesCommand } = require('@aws-sdk
 const { DirectoryServiceDataClient, ListGroupMembersCommand } = require('@aws-sdk/client-directory-service-data');
 const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { CognitoIdentityProviderClient, ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
-const { requireAdmin, requireSelfOrAdmin } = require('../shared/authz');
+const { requireAdmin, requireSelfOrAdmin, assigneeIds } = require('../shared/authz');
 const { requestSummary } = require('../shared/log-redact');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
@@ -421,12 +421,9 @@ async function getWorkstations(event) {
           
           console.log(`Checking DynamoDB group memberships in ${(groupsResult.Items || []).length} groups`);
           
-          // Build variants for group membership check (with and without IdP prefix)
-          const memberVariants = [userIdForQuery];
-          if (userIdForQuery.includes('_')) {
-            const stripped = userIdForQuery.split('_').slice(1).join('_');
-            if (stripped && stripped !== userIdForQuery) memberVariants.push(stripped);
-          }
+          // The caller's own id, plus the bare email for a federated
+          // Identity Center sign-in (see assigneeIds)
+          const memberVariants = assigneeIds(event);
           
           for (const group of groupsResult.Items || []) {
             const members = group.members || [];
@@ -476,17 +473,11 @@ async function getWorkstations(event) {
       }
       
       // Query workstations assigned directly to user
-      // Also query with stripped userId (without IdP prefix) to handle workstations
-      // assigned before the user first logged in via Cognito (Identity Center sync
+      // A federated Identity Center user also gets workstations assigned to
+      // their bare email before the first sign-in (Identity Center sync
       // stores userId without the "IdentityCenter_" prefix, but after login the
-      // Cognito username includes it)
-      const userIdVariants = [userIdForQuery];
-      if (userIdForQuery.includes('_')) {
-        const strippedId = userIdForQuery.split('_').slice(1).join('_');
-        if (strippedId && strippedId !== userIdForQuery) {
-          userIdVariants.push(strippedId);
-        }
-      }
+      // Cognito username includes it). See assigneeIds.
+      const userIdVariants = tokenType === 'cognito' ? assigneeIds(event) : [userIdForQuery];
       console.log(`Querying GSI with ${userIdVariants.length} user ID variants`);
       
       const directQueries = userIdVariants.map(uid =>
@@ -1245,6 +1236,11 @@ async function updateWorkstation(instanceId, updateData) {
         }
       }
       
+      // Mountpoint for S3 grants follow the attachments on every workstation
+      await requestS3AccessSync(instanceId);
+      // So do the FSx for ONTAP NFS export rules
+      await requestOntapAccessSync(instanceId);
+
       // Trigger NFS mount manager for Linux/macOS
       if ((platform === 'linux' || platform === 'macos') && process.env.FSX_NFS_MOUNT_MANAGER_FUNCTION_ARN) {
         try {
@@ -1275,6 +1271,42 @@ async function updateWorkstation(instanceId, updateData) {
       headers: { 'Content-Type': 'application/json', ...corsHeaders },
       body: JSON.stringify({ error: 'Failed to update workstation' })
     };
+  }
+}
+
+/**
+ * Ask lambda/workstation-s3-access to sync every Mountpoint for S3 grant
+ * (asynchronous, like the mount manager triggers).
+ */
+async function requestS3AccessSync(instanceId) {
+  if (!process.env.WORKSTATION_S3_ACCESS_FUNCTION) return;
+  try {
+    await lambdaClient.send(new InvokeCommand({
+      FunctionName: process.env.WORKSTATION_S3_ACCESS_FUNCTION,
+      InvocationType: 'Event',
+      Payload: JSON.stringify({ action: 'sync' }),
+    }));
+    console.log(`Workstation S3 access sync requested after a change to ${instanceId}`);
+  } catch (error) {
+    console.error('Failed to request workstation S3 access sync for', instanceId + ':', error.name, error.message);
+  }
+}
+
+/**
+ * Ask the configure-ontap-cifs function to rewrite every FSx for ONTAP NFS
+ * export rule from the current attachments (asynchronous).
+ */
+async function requestOntapAccessSync(instanceId) {
+  if (!process.env.ONTAP_ACCESS_SYNC_FUNCTION) return;
+  try {
+    await lambdaClient.send(new InvokeCommand({
+      FunctionName: process.env.ONTAP_ACCESS_SYNC_FUNCTION,
+      InvocationType: 'Event',
+      Payload: JSON.stringify({ action: 'syncAccess' }),
+    }));
+    console.log(`ONTAP access sync requested after a change to ${instanceId}`);
+  } catch (error) {
+    console.error('Failed to request ONTAP access sync for', instanceId + ':', error.name, error.message);
   }
 }
 
@@ -1321,6 +1353,13 @@ async function deleteWorkstation(instanceId) {
       TableName: process.env.WORKSTATION_TABLE_NAME,
       Key: { instanceId }
     }));
+
+    if (Object.values(workstationResult.Item?.storageConfig || {}).some((c) => c?.type === 'mountpoint-s3')) {
+      await requestS3AccessSync(instanceId);
+    }
+    if (Object.keys(workstationResult.Item?.storageConfig || {}).length > 0) {
+      await requestOntapAccessSync(instanceId);
+    }
     
     return {
       statusCode: 200,

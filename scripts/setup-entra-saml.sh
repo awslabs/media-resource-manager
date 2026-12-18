@@ -123,7 +123,7 @@ CLIENT_CONFIG=$(aws cognito-idp describe-user-pool-client \
     --user-pool-id "$USER_POOL_ID" \
     --client-id "$CLIENT_ID" \
     --region "$REGION" \
-    --query "UserPoolClient")
+    --query "UserPoolClient" --output json)
 
 # Extract current providers and add the new one
 CURRENT_PROVIDERS=$(echo "$CLIENT_CONFIG" | jq -r '.SupportedIdentityProviders // ["COGNITO"] | join(" ")')
@@ -131,19 +131,13 @@ if ! echo "$CURRENT_PROVIDERS" | grep -qw "$PROVIDER_NAME"; then
     CURRENT_PROVIDERS="$CURRENT_PROVIDERS $PROVIDER_NAME"
 fi
 
-# Extract current callback/logout URLs
-CALLBACK_URLS=$(echo "$CLIENT_CONFIG" | jq -c '.CallbackURLs // []')
-LOGOUT_URLS=$(echo "$CLIENT_CONFIG" | jq -c '.LogoutURLs // []')
-
+# UpdateUserPoolClient replaces every setting, so the current settings
+# (callback URLs, auth flows, token validity, write attributes) are carried
+# through.
+CLIENT_UPDATE=$(echo "$CLIENT_CONFIG" | node "$(dirname "$0")/user-pool-client-update.js" \
+    --providers "$CURRENT_PROVIDERS")
 aws cognito-idp update-user-pool-client \
-    --user-pool-id "$USER_POOL_ID" \
-    --client-id "$CLIENT_ID" \
-    --supported-identity-providers $CURRENT_PROVIDERS \
-    --allowed-o-auth-flows code \
-    --allowed-o-auth-scopes email openid profile \
-    --allowed-o-auth-flows-user-pool-client \
-    --callback-urls "$CALLBACK_URLS" \
-    --logout-urls "$LOGOUT_URLS" \
+    --cli-input-json "$CLIENT_UPDATE" \
     --region "$REGION" > /dev/null
 
 echo "✅ Client updated with providers: $CURRENT_PROVIDERS"

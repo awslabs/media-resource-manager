@@ -8,6 +8,31 @@ const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const dynamodb = DynamoDBDocumentClient.from(new DynamoDBClient());
 const lambda = new LambdaClient();
 
+/**
+ * A workstation whose SMB mount secret was rewritten while it was stopped
+ * (smbScriptPending) gets its current logon script now that it runs. The
+ * SMB mount manager waits for the SSM agent and clears the flag.
+ */
+async function sendPendingLogonScript(instanceId) {
+    if (!process.env.SMB_MOUNT_MANAGER_FUNCTION) return;
+    try {
+        const { Item } = await dynamodb.send(new GetCommand({
+            TableName: process.env.WORKSTATION_TABLE_NAME,
+            Key: { instanceId },
+            ProjectionExpression: 'smbScriptPending',
+        }));
+        if (Item?.smbScriptPending !== true) return;
+        await lambda.send(new InvokeCommand({
+            FunctionName: process.env.SMB_MOUNT_MANAGER_FUNCTION,
+            InvocationType: 'Event',
+            Payload: JSON.stringify({ action: 'refreshPending', instanceId }),
+        }));
+        console.log(`Pending logon script requested for ${instanceId}`);
+    } catch (error) {
+        console.error(`Could not request the pending logon script for ${instanceId}:`, error.name, error.message);
+    }
+}
+
 exports.handler = async (event) => {
     console.log('EC2 State Change Event:', JSON.stringify(event, null, 2));
 
@@ -123,6 +148,7 @@ exports.handler = async (event) => {
               } catch (condErr) {
                 // Not in Rebooting state — that's fine, ignore
               }
+              await sendPendingLogonScript(instanceId);
             } else if (state === 'stopped') {
               // Set workflow status to "Stopped" when instance is fully stopped
               // But don't overwrite if the start workflow already completed (race condition)

@@ -6,8 +6,9 @@ const { DynamoDBDocumentClient, GetCommand, ScanCommand, QueryCommand } = requir
 const { DirectoryServiceClient, DescribeDirectoriesCommand } = require('@aws-sdk/client-directory-service');
 const { DirectoryServiceDataClient, ListGroupMembersCommand, DescribeUserCommand, ListGroupsForMemberCommand } = require('@aws-sdk/client-directory-service-data');
 const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
-const { CognitoIdentityProviderClient, AdminGetUserCommand } = require('@aws-sdk/client-cognito-identity-provider');
+const { CognitoIdentityProviderClient, AdminGetUserCommand, AdminListGroupsForUserCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const { requestSummary } = require('../shared/log-redact');
+const { isCognitoAdmin } = require('../shared/authz');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
@@ -146,6 +147,30 @@ async function getUserDetails(userId, event) {
   }
 }
 
+async function getAdminGroupName() {
+  try {
+    const pascalCaseName = process.env.PASCAL_CASE_NAME || 'MediaResourceManager';
+    const result = await ssm.send(new GetParameterCommand({ Name: `/${pascalCaseName}/Auth/AdminGroupName` }));
+    return result.Parameter.Value;
+  } catch (error) {
+    console.log('AdminGroupName parameter not found, defaulting to MRM-Admins');
+    return 'MRM-Admins';
+  }
+}
+
+// Administrator as the API decides it: membership of the admin group in the
+// user pool (and, for federated users, the IdP-mapped custom:groups).
+async function isCognitoUserAdmin(userPoolId, username, attributes) {
+  let poolGroups = [];
+  try {
+    const result = await cognitoClient.send(new AdminListGroupsForUserCommand({ UserPoolId: userPoolId, Username: username }));
+    poolGroups = (result.Groups || []).map(g => g.GroupName);
+  } catch (error) {
+    console.log('Could not fetch Cognito groups for user:', error.name);
+  }
+  return isCognitoAdmin(attributes, poolGroups, await getAdminGroupName());
+}
+
 // Get user details from Cognito (for Cognito auth mode)
 async function getUserDetailsCognito(userId) {
   try {
@@ -250,7 +275,7 @@ async function getUserDetailsCognito(userId) {
       firstName: attributes.given_name || attributes.name?.split(' ')[0] || displayUsername,
       lastName: attributes.family_name || attributes.name?.split(' ').slice(1).join(' ') || '',
       department: attributes['custom:department'] || '',
-      isAdmin: attributes['custom:isAdmin'] === 'true',
+      isAdmin: await isCognitoUserAdmin(userPoolId, username, attributes),
       createdAt: cognitoUser.UserCreateDate?.toISOString() || new Date().toISOString(),
       enabled: cognitoUser.Enabled || false,
       cognitoUser: true

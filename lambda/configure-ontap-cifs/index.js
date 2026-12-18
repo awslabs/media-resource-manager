@@ -8,7 +8,7 @@ const { SecretsManagerClient, GetSecretValueCommand, UpdateSecretCommand } = req
 const { FSxClient, DescribeStorageVirtualMachinesCommand } = require('@aws-sdk/client-fsx');
 const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
-const { DynamoDBDocumentClient, GetCommand } = require('@aws-sdk/lib-dynamodb');
+const { DynamoDBDocumentClient, GetCommand, ScanCommand } = require('@aws-sdk/lib-dynamodb');
 
 const secretsManager = new SecretsManagerClient();
 const fsx = new FSxClient();
@@ -20,6 +20,9 @@ const PASCAL_CASE_NAME = process.env.PASCAL_CASE_NAME || 'MediaResourceManager';
 const ACRONYM = process.env.ACRONYM || 'acem';
 const PRIMARY_REGION = process.env.AWS_REGION;
 const REGIONAL_HUBS_TABLE = process.env.REGIONAL_HUBS_TABLE_NAME;
+// Primary only: read to work out which workstations each volume is attached to.
+const STORAGE_TABLE_NAME = process.env.STORAGE_TABLE_NAME;
+const WORKSTATION_TABLE_NAME = process.env.WORKSTATION_TABLE_NAME;
 
 /**
  * Check if a region has a regional hub with the configure-ontap-cifs Lambda deployed
@@ -251,8 +254,36 @@ function executeOntapCommand(host, username, password, command, timeout = 30000)
  * Configure CIFS/SMB and NFS export policy on FSxN SVM
  */
 exports.handler = async (event) => {
-    console.log('Configure ONTAP CIFS/NFS event:', JSON.stringify(event, null, 2));
-    
+    console.log('Configure ONTAP CIFS/NFS event:', JSON.stringify(event.ResponseURL ? { ...event, ResponseURL: '[REDACTED]' } : event, null, 2));
+
+    // Custom resource (deploy): apply the access rules to every ONTAP storage.
+    // A failure is logged and does not fail the deploy.
+    if (event.RequestType) {
+        if (event.RequestType !== 'Delete') {
+            try {
+                const result = await syncAll();
+                console.log('ONTAP access sync:', JSON.stringify(result.results.map((r) => ({ storageId: r.storageId, status: r.status, clients: r.clients?.length }))));
+            } catch (error) {
+                console.error('ONTAP access sync failed:', error.message);
+            }
+        }
+        return { PhysicalResourceId: 'ontap-access-sync' };
+    }
+    // Attach, detach or workstation delete (primary): every ONTAP storage.
+    if (event.action === 'syncAccess') {
+        return await syncAll();
+    }
+    // From the primary function for storage in this Region (regional hub).
+    if (event.action === 'applyAccess') {
+        try {
+            const applied = await applyAccess(event.storageId, event.svmId, event.clientIps);
+            return { ...applied, status: 'applied' };
+        } catch (error) {
+            console.error(`Access rules for ONTAP storage ${event.storageId} failed:`, error.message);
+            return { storageId: event.storageId, status: 'failed', error: error.message };
+        }
+    }
+
     const { storageId, type, parsedOutputs, region, isRegionalInvocation } = event;
     
     // Only configure for FSxN storage
@@ -313,10 +344,16 @@ exports.handler = async (event) => {
         const credentials = JSON.parse(secretResponse.SecretString);
         const vsadminPassword = credentials.vsadminPassword;
         
-        // Configure NFS export policy first (always do this)
+        // NFS export policy first (always): only the workstations the storage
+        // is attached to (none for a new volume, until an attach).
         let nfsConfigured = false;
         try {
-            nfsConfigured = await configureNfsExportPolicy(managementEndpoint, vsadminPassword, svmName);
+            let clientIps = event.clientIps || [];
+            if (!event.clientIps && STORAGE_TABLE_NAME && WORKSTATION_TABLE_NAME) {
+                clientIps = (await assignedClients()).find((t) => t.storageId === storageId)?.clientIps || [];
+            }
+            await applyNfsExportPolicy(managementEndpoint, vsadminPassword, svmName, clientIps);
+            nfsConfigured = true;
         } catch (nfsError) {
             console.error('NFS export policy configuration failed:', nfsError.message);
         }
@@ -462,136 +499,35 @@ exports.handler = async (event) => {
             }
         }
         
-        // Step 4: Grant Everyone full access to the share
+        // Step 4: Share access for the SMB user only (replaces the Everyone
+        // entry ONTAP gives a new share)
         console.log('Step 4: Setting share permissions...');
         try {
-            const result = await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `cifs share access-control create -share vol1 -user-or-group Everyone -permission Full_Control`
-            );
-            console.log('Access control result:', result);
+            await applyShareAcl(managementEndpoint, vsadminPassword, 'vol1', localUserName);
         } catch (err) {
-            if (err.message?.includes('already exists') || err.output?.includes('already exists') ||
-                err.message?.includes('duplicate entry') || err.output?.includes('duplicate entry')) {
-                console.log('Access control already exists, continuing...');
-            } else {
-                console.warn('Access control warning:', err.message);
-            }
+            console.warn('Share access warning:', err.message);
         }
         
         // Step 5: Change volume security style to UNIX for proper NFS access
-        // UNIX security style works best for multi-protocol without AD
-        // SMB still works - Windows users map to unix UIDs
+        // UNIX security style works best for multi-protocol without AD; SMB
+        // users map to the default UNIX user (pcuser, 65534). The volume root
+        // is 1777 (sticky: users can't remove each other's files) owned by
+        // 65534, so NFS and SMB users of the attached workstations can write.
+        // Which workstations reach the volume at all is set by the export
+        // policy.
         console.log('Step 5: Setting volume to UNIX security style...');
-        try {
-            await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `volume modify -volume *_vol1 -security-style unix -unix-permissions 0777 -user 0 -group 0`,
-                30000
-            );
-            console.log('Volume security style set to UNIX with 0777 permissions');
-        } catch (err) {
-            console.warn('Volume security style change warning:', err.message);
-            // Try just permissions if security style change fails
-            try {
-                await executeOntapCommand(
-                    managementEndpoint,
-                    'vsadmin',
-                    vsadminPassword,
-                    `volume modify -volume *_vol1 -unix-permissions 0777`,
-                    30000
-                );
-            } catch (e) {
-                console.warn('Volume permissions warning:', e.message);
-            }
-        }
-        
-        // Step 6: Set file directory security on the junction path for NTFS ACLs (SMB write access)
-        console.log('Step 6: Configuring NTFS file directory security for SMB write access...');
-        try {
-            // Create security descriptor with Everyone full control
-            await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `vserver security file-directory ntfs create -ntfs-sd sd_everyone -owner BUILTIN\\Administrators -group BUILTIN\\Administrators`,
-                30000
-            );
-            console.log('NTFS SD created');
-        } catch (err) {
-            if (err.message?.includes('already exists') || err.output?.includes('already exists')) {
-                console.log('NTFS SD already exists');
-            } else {
-                console.warn('NTFS SD create warning:', err.message);
-            }
-        }
-        
-        // Add DACL entry for Everyone with full control
-        try {
-            await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `vserver security file-directory ntfs dacl add -ntfs-sd sd_everyone -access-type allow -account Everyone -rights full-control -apply-to this-folder,sub-folders,files`,
-                30000
-            );
-            console.log('NTFS DACL added');
-        } catch (err) {
-            if (err.message?.includes('already exists') || err.output?.includes('already exists')) {
-                console.log('NTFS DACL already exists');
-            } else {
-                console.warn('NTFS DACL add warning:', err.message);
-            }
-        }
-        
-        // Create policy
-        try {
-            await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `vserver security file-directory policy create -policy-name policy_everyone`,
-                30000
-            );
-            console.log('Policy created');
-        } catch (err) {
-            if (!err.message?.includes('already exists') && !err.output?.includes('already exists')) {
-                console.warn('Policy create warning:', err.message);
-            }
-        }
-        
-        // Add task to policy
-        try {
-            await executeOntapCommand(
-                managementEndpoint,
-                'vsadmin',
-                vsadminPassword,
-                `vserver security file-directory policy task add -policy-name policy_everyone -path /vol1 -ntfs-sd sd_everyone -security-type ntfs`,
-                30000
-            );
-            console.log('Policy task added');
-        } catch (err) {
-            if (!err.message?.includes('already exists') && !err.output?.includes('already exists')) {
-                console.warn('Policy task add warning:', err.message);
-            }
-        }
-        
-        // Apply the policy to set NTFS permissions
         try {
             const result = await executeOntapCommand(
                 managementEndpoint,
                 'vsadmin',
                 vsadminPassword,
-                `vserver security file-directory apply -policy-name policy_everyone`,
-                60000
+                `volume modify -volume *_vol1 -security-style unix -unix-permissions 1777 -user 65534 -group 65534`,
+                30000
             );
-            console.log('Policy applied:', result.output);
+            if (result.code !== 0) throw new Error(result.output);
+            console.log('Volume security style set to UNIX, root 1777 owned by 65534');
         } catch (err) {
-            console.warn('Policy apply warning:', err.message);
+            console.warn('Volume security style change warning:', err.message);
         }
         
         // Update the secret with SMB credentials
@@ -641,124 +577,176 @@ exports.handler = async (event) => {
     }
 };
 
+const IPV4_PATTERN = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
 /**
- * Configure NFS export policy to allow read/write access from all clients
- * This fixes the "Permission denied" error when writing to NFS mounts
+ * NFS export rules for an MRM volume: one rule that matches only the given
+ * workstation IPs. Root on a client maps to the anonymous user (65534), as
+ * does any unauthenticated request. With no clients the list is empty, and
+ * an export policy with no rules denies every client.
  */
-async function configureNfsExportPolicy(managementEndpoint, vsadminPassword, svmName) {
-    console.log('Configuring NFS export policy for full read/write access...');
-    
-    // Step 1: Create a permissive export policy (or use default)
-    const policyName = 'fsxn_full_access';
-    
-    try {
-        // Try to create the export policy via REST API
-        console.log(`Creating export policy: ${policyName}`);
-        await ontapRestCall(
-            managementEndpoint,
-            'vsadmin',
-            vsadminPassword,
-            'POST',
-            '/protocols/nfs/export-policies',
-            {
-                svm: { name: svmName },
-                name: policyName
+function exportRules(clientIps) {
+    const clients = [...new Set(clientIps || [])].filter((ip) => IPV4_PATTERN.test(ip)).sort();
+    if (clients.length === 0) return [];
+    return [{
+        clients: clients.map((ip) => ({ match: ip })),
+        protocols: ['nfs'],
+        ro_rule: ['sys'],
+        rw_rule: ['sys'],
+        superuser: ['none'],
+        anonymous_user: '65534',
+    }];
+}
+
+/**
+ * Replace every rule of the SVM's `default` export policy (the policy MRM's
+ * volume uses) with exportRules(clientIps). ONTAP REST PATCH on an export
+ * policy replaces its whole rule list. Returns the client list applied.
+ */
+async function applyNfsExportPolicy(managementEndpoint, vsadminPassword, svmName, clientIps) {
+    const rules = exportRules(clientIps);
+    const clients = rules.length ? rules[0].clients.map((c) => c.match) : [];
+    const found = await ontapRestCall(
+        managementEndpoint, 'vsadmin', vsadminPassword, 'GET',
+        `/protocols/nfs/export-policies?svm.name=${encodeURIComponent(svmName)}&name=default&fields=id`
+    );
+    const policyId = found.data?.records?.[0]?.id;
+    if (policyId === undefined || policyId === null) {
+        throw new Error(`Export policy "default" not found on SVM ${svmName}`);
+    }
+    await ontapRestCall(
+        managementEndpoint, 'vsadmin', vsadminPassword, 'PATCH',
+        `/protocols/nfs/export-policies/${encodeURIComponent(policyId)}`,
+        { rules }
+    );
+    console.log(`NFS export policy "default" on ${svmName}: ${clients.length} client(s) allowed${clients.length ? ` (${clients.join(', ')})` : ''}`);
+    return clients;
+}
+
+/** True when an ONTAP CLI result is a success or an "already there" error. */
+function cliOkOrExists(result, ...okPatterns) {
+    if (result.code === 0) return true;
+    const text = `${result.output || ''} ${result.error || ''}`;
+    return okPatterns.some((p) => text.includes(p));
+}
+
+/**
+ * SMB share ACL: Full_Control for the storage's SMB user only. ONTAP creates
+ * a new share with Everyone / Full_Control; that entry is removed once the
+ * SMB user's entry is in place.
+ */
+async function applyShareAcl(managementEndpoint, vsadminPassword, shareName, smbUser) {
+    if (!/^[A-Za-z0-9_-]+$/.test(shareName || '') || !/^[A-Za-z0-9_-]+\\[A-Za-z0-9_.-]+$/.test(smbUser || '')) {
+        throw new Error('Invalid share name or SMB user');
+    }
+    const grant = await executeOntapCommand(
+        managementEndpoint, 'vsadmin', vsadminPassword,
+        `cifs share access-control create -share ${shareName} -user-or-group ${smbUser} -permission Full_Control`
+    );
+    if (!cliOkOrExists(grant, 'duplicate entry', 'already exists')) {
+        throw new Error(`Could not grant ${smbUser} on share ${shareName}: ${grant.output}`);
+    }
+    const remove = await executeOntapCommand(
+        managementEndpoint, 'vsadmin', vsadminPassword,
+        `cifs share access-control delete -share ${shareName} -user-or-group Everyone`
+    );
+    if (!cliOkOrExists(remove, 'There are no entries matching', "entry doesn't exist", 'does not exist')) {
+        throw new Error(`Could not remove Everyone from share ${shareName}: ${remove.output}`);
+    }
+    console.log(`Share ${shareName}: Full_Control for ${smbUser} only`);
+}
+
+/**
+ * Apply the access rules to one MRM ONTAP storage: the NFS export rule for
+ * clientIps and, when SMB is configured, the share ACL for its SMB user.
+ */
+async function applyAccess(storageId, svmId, clientIps) {
+    const svmResponse = await fsx.send(new DescribeStorageVirtualMachinesCommand({ StorageVirtualMachineIds: [svmId] }));
+    const svm = svmResponse.StorageVirtualMachines?.[0];
+    const managementEndpoint = svm?.Endpoints?.Management?.DNSName;
+    if (!svm || !managementEndpoint) throw new Error(`SVM ${svmId} or its management endpoint not found`);
+    const secretResponse = await secretsManager.send(new GetSecretValueCommand({
+        SecretId: `/${PASCAL_CASE_NAME}/Storage/${storageId}/OntapAdminCredentials`
+    }));
+    const credentials = JSON.parse(secretResponse.SecretString);
+    const clients = await applyNfsExportPolicy(managementEndpoint, credentials.vsadminPassword, svm.Name, clientIps);
+    if (credentials.smbUser) {
+        await applyShareAcl(managementEndpoint, credentials.vsadminPassword, credentials.shareName || 'vol1', credentials.smbUser);
+    }
+    return { storageId, clients };
+}
+
+async function scanAll(TableName, ProjectionExpression, ExpressionAttributeNames) {
+    const items = [];
+    let ExclusiveStartKey;
+    do {
+        const page = await dynamodb.send(new ScanCommand({ TableName, ProjectionExpression, ExpressionAttributeNames, ExclusiveStartKey }));
+        items.push(...(page.Items || []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+    return items;
+}
+
+/**
+ * NFS clients allowed on each ONTAP storage: the private IPs of the Linux
+ * and macOS workstations it is attached to with Auto mount on (as for
+ * Mountpoint for S3 grants), in the storage's Region. A
+ * workstation keeps its private IP across stop and start (the console
+ * refreshes the recorded IP from EC2). Windows workstations mount over SMB,
+ * which the export policy does not govern.
+ */
+async function assignedClients() {
+    const storages = (await scanAll(STORAGE_TABLE_NAME, '#id, #type, #region, #outputs, #svm',
+        { '#id': 'storageId', '#type': 'type', '#region': 'region', '#outputs': 'parsedOutputs', '#svm': 'svmId' }))
+        .filter((s) => s.type === 'fsx-ontap');
+    const workstations = await scanAll(WORKSTATION_TABLE_NAME, '#id, #platform, #region, #ip, #storage',
+        { '#id': 'instanceId', '#platform': 'platform', '#region': 'region', '#ip': 'privateIpAddress', '#storage': 'storageConfig' });
+    return storages.map((storage) => {
+        let parsed = {};
+        try { parsed = typeof storage.parsedOutputs === 'string' ? JSON.parse(storage.parsedOutputs) : (storage.parsedOutputs || {}); } catch (e) { parsed = {}; }
+        const storageRegion = storage.region || PRIMARY_REGION;
+        const clientIps = workstations
+            .filter((w) => w.storageConfig?.[storage.storageId]?.autoMount === true)
+            .filter((w) => (w.platform || 'windows').toLowerCase() !== 'windows')
+            .filter((w) => (w.region || PRIMARY_REGION) === storageRegion)
+            .map((w) => w.privateIpAddress)
+            .filter((ip) => {
+                if (IPV4_PATTERN.test(ip || '')) return true;
+                console.warn(`A workstation attached to ${storage.storageId} has no private IP on record; it is left out`);
+                return false;
+            });
+        return { storageId: storage.storageId, region: storageRegion, svmId: storage.svmId || parsed.svmId, clientIps };
+    });
+}
+
+/**
+ * Apply the access rules to every ONTAP storage from the current
+ * attachments. Runs on attach, detach and workstation delete, and on deploy.
+ * Storage in another Region goes to that Region's hub function.
+ */
+async function syncAll() {
+    const results = [];
+    for (const target of await assignedClients()) {
+        try {
+            if (!target.svmId) throw new Error('No SVM ID');
+            if (target.region !== PRIMARY_REGION) {
+                const regional = await invokeRegionalLambda(target.region, {
+                    action: 'applyAccess', storageId: target.storageId, svmId: target.svmId, clientIps: target.clientIps,
+                });
+                if (!regional || regional.status !== 'applied') throw new Error(`Regional function in ${target.region} did not apply the rules`);
+                results.push({ storageId: target.storageId, status: 'applied', clients: regional.clients });
+            } else {
+                const applied = await applyAccess(target.storageId, target.svmId, target.clientIps);
+                results.push({ ...applied, status: 'applied' });
             }
-        );
-        console.log(`Export policy ${policyName} created`);
-    } catch (err) {
-        if (err.message?.includes('already exists') || err.message?.includes('duplicate')) {
-            console.log(`Export policy ${policyName} already exists`);
-        } else {
-            console.warn('Export policy create warning:', err.message);
+        } catch (error) {
+            console.error(`Access rules for ONTAP storage ${target.storageId} failed:`, error.message);
+            results.push({ storageId: target.storageId, status: 'failed', error: error.message });
         }
     }
-    
-    // Step 2: Add export policy rule allowing all access
-    // Use SSH to add the rule since REST API for rules can be complex
-    console.log('Adding export policy rule for full access...');
-    
-    // First, try to modify existing rule 1 to be permissive
-    try {
-        const result = await executeOntapCommand(
-            managementEndpoint,
-            'vsadmin',
-            vsadminPassword,
-            `export-policy rule modify -policyname default -ruleindex 1 -clientmatch 0.0.0.0/0 -rorule any -rwrule any -superuser any -anon 0`,
-            15000
-        );
-        console.log('Modified existing export policy rule:', result);
-    } catch (err) {
-        console.log('Could not modify existing rule, will create new one');
-    }
-    
-    // Add permissive rule to default export policy (which is applied to volumes by default)
-    console.log('Adding permissive rule to default export policy...');
-    try {
-        const result = await executeOntapCommand(
-            managementEndpoint,
-            'vsadmin',
-            vsadminPassword,
-            `export-policy rule create -policyname default -clientmatch 0.0.0.0/0 -rorule any -rwrule any -superuser any -anon 0`,
-            30000
-        );
-        console.log('Export policy rule create result:', result);
-    } catch (err) {
-        if (err.message?.includes('already exists') || err.message?.includes('duplicate') ||
-            err.output?.includes('already exists') || err.output?.includes('duplicate')) {
-            console.log('Export policy rule already exists');
-        } else {
-            // Try alternative syntax
-            console.log('Trying alternative export policy rule syntax...');
-            try {
-                const result = await executeOntapCommand(
-                    managementEndpoint,
-                    'vsadmin',
-                    vsadminPassword,
-                    `vserver export-policy rule create -vserver ${svmName} -policyname default -clientmatch 0.0.0.0/0 -rorule any -rwrule any -superuser any -anon 0`,
-                    30000
-                );
-                console.log('Alternative export policy rule result:', result);
-            } catch (altErr) {
-                console.warn('Alternative export policy rule warning:', altErr.message);
-            }
-        }
-    }
-    
-    // Step 3: Ensure the volume uses the default export policy with our permissive rule
-    // The volume should already use 'default' policy, but let's verify
-    console.log('Verifying volume export policy...');
-    try {
-        const result = await executeOntapCommand(
-            managementEndpoint,
-            'vsadmin',
-            vsadminPassword,
-            `volume show -fields policy`,
-            15000
-        );
-        console.log('Volume export policy:', result.output);
-    } catch (err) {
-        console.warn('Volume policy check warning:', err.message);
-    }
-    
-    // Step 4: Show the export policy rules for verification
-    console.log('Listing export policy rules...');
-    try {
-        const result = await executeOntapCommand(
-            managementEndpoint,
-            'vsadmin',
-            vsadminPassword,
-            `export-policy rule show -policyname default`,
-            15000
-        );
-        console.log('Export policy rules:', result.output);
-    } catch (err) {
-        console.warn('Export policy rule show warning:', err.message);
-    }
-    
-    console.log('NFS export policy configuration completed');
-    return true;
+    return { success: results.every((r) => r.status === 'applied'), results };
 }
 
 // Exported for unit tests.
 exports.generatePassword = generatePassword;
+exports.exportRules = exportRules;

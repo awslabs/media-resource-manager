@@ -35,9 +35,38 @@ function getCallerIdentity(event) {
   return {
     username,
     isAdmin,
+    federated: authorizer.federated === 'true' || authorizer.federated === true,
     email: authorizer.email || null,
     tokenType: authorizer.tokenType || null
   };
+}
+
+const IDENTITY_CENTER_PREFIX = 'IdentityCenter_';
+
+/**
+ * The assignment ids the caller answers to: their own id, plus, for a
+ * federated Identity Center sign-in (IdentityCenter_<email>), the bare
+ * <email> that the Identity Center sync assigns before the first sign-in.
+ */
+function assigneeIds(event) {
+  const { username, federated } = getCallerIdentity(event);
+  if (!username) return [];
+  const ids = [username];
+  if (federated && username.startsWith(IDENTITY_CENTER_PREFIX) &&
+      username.length > IDENTITY_CENTER_PREFIX.length) {
+    ids.push(username.slice(IDENTITY_CENTER_PREFIX.length));
+  }
+  return ids;
+}
+
+/**
+ * True when assignedUserId is one of the caller's assignee ids. The whole id
+ * is compared, ignoring case.
+ */
+function isAssignee(event, assignedUserId) {
+  if (typeof assignedUserId !== 'string' || !assignedUserId) return false;
+  const assigned = assignedUserId.toLowerCase();
+  return assigneeIds(event).some(id => id.toLowerCase() === assigned);
 }
 
 function forbidden(reason) {
@@ -91,8 +120,44 @@ function requireSelfOrAdmin(event, targetUsername) {
   return null;
 }
 
+/** Group names from a custom:groups value: a JSON array or a comma-separated list. */
+function parseGroupList(value) {
+  if (Array.isArray(value)) return value.map(g => String(g).trim()).filter(Boolean);
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return (Array.isArray(parsed) ? parsed : [parsed]).map(g => String(g).trim()).filter(Boolean);
+  } catch (e) {
+    return value.replace(/^\[|\]$/g, '').split(',').map(g => g.trim()).filter(Boolean);
+  }
+}
+
+/**
+ * Whether a Cognito user is an administrator, decided the way the JWT
+ * authorizer decides it from the token's cognito:groups: membership of an
+ * admin group (adminGroupConfig, comma-separated, e.g. /Auth/AdminGroupName)
+ * in the user pool (poolGroups, from AdminListGroupsForUser), or, for a
+ * federated user, in the groups their identity provider maps to
+ * custom:groups, which the pre-token-generation trigger adds to
+ * cognito:groups. A user is federated when Cognito has set their identities
+ * attribute. custom:isAdmin and a native user's custom:groups are not used.
+ *
+ * attributes: the user's attributes as a { Name: Value } object.
+ */
+function isCognitoAdmin(attributes, poolGroups, adminGroupConfig) {
+  const adminGroups = String(adminGroupConfig || 'MRM-Admins').split(',')
+    .map(g => g.trim().toLowerCase()).filter(Boolean);
+  const attrs = attributes || {};
+  const federated = typeof attrs.identities === 'string' && attrs.identities.length > 0;
+  const groups = [...(poolGroups || []), ...(federated ? parseGroupList(attrs['custom:groups']) : [])];
+  return groups.some(g => adminGroups.includes(String(g).toLowerCase()));
+}
+
 module.exports = {
   getCallerIdentity,
+  isCognitoAdmin,
+  assigneeIds,
+  isAssignee,
   requireAdmin,
   requireSelfOrAdmin,
   forbidden,

@@ -4,20 +4,23 @@
 // SSM Document: Windows Auto-Login Configuration
 // Configures Windows auto-login for standalone workstations using password from Secrets Manager
 // Parameters:
-//   - PascalCaseName: The pascal case name prefix for SSM parameters (e.g., MediaResourceManager)
-//   - PrimaryRegion: The primary region where SSM parameters and secrets are stored (e.g., us-east-1)
+//   - AdminPasswordSecretArn: ARN of this workstation's own admin password secret
+//     (/<ProductName>/Workstation/<instanceId>/AdminPassword, lambda/shared/workstation-secrets.js)
+//   - PrimaryRegion: The primary region where the secret is stored (e.g., us-east-1)
 
 module.exports = {
   schemaVersion: '2.2',
   description: 'Configure Windows auto-login for standalone workstations',
   parameters: {
-    PascalCaseName: {
+    AdminPasswordSecretArn: {
       type: 'String',
-      description: 'Pascal case name prefix for SSM parameters'
+      description: 'ARN of the workstation admin password secret',
+      allowedPattern: '^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
     },
     PrimaryRegion: {
       type: 'String',
-      description: 'Primary region where SSM parameters and secrets are stored'
+      description: 'Primary region where the secret is stored',
+      allowedPattern: '^[a-z]{2}(-[a-z]+)+-[0-9]+$'
     }
   },
   mainSteps: [
@@ -28,12 +31,11 @@ module.exports = {
         runCommand: [
           '# Configure Windows Auto-Login for standalone workstations',
           'param(',
-          '    [string]$PascalCaseName = "{{PascalCaseName}}",',
+          '    [string]$AdminPasswordSecretArn = "{{AdminPasswordSecretArn}}",',
           '    [string]$PrimaryRegion = "{{PrimaryRegion}}"',
           ')',
           '',
           'Write-Host "Configuring Windows auto-login and session persistence for DCV access"',
-          'Write-Host "PascalCaseName: $PascalCaseName"',
           'Write-Host "PrimaryRegion: $PrimaryRegion"',
           '',
           'try {',
@@ -43,16 +45,13 @@ module.exports = {
           '    Set-ItemProperty -Path $regPath -Name "ForceAutoLogon" -Value "1" -Type String -Force',
           '    Set-ItemProperty -Path $regPath -Name "DefaultUserName" -Value "Administrator" -Type String -Force',
           '    ',
-          '    # SSM parameter and Secrets Manager secret are in primary region',
+          '    # The Secrets Manager secret is in primary region',
           '    Write-Host "Setting AWS region to primary region: $PrimaryRegion"',
           '    Set-DefaultAWSRegion -Region $PrimaryRegion',
           '    ',
-          '    $secretArnParam = "/$PascalCaseName/Workstation/StandaloneAdminPasswordSecretArn"',
-          '    Write-Host "Getting secret ARN from SSM parameter: $secretArnParam"',
-          '    $secretArn = (Get-SSMParameter -Name $secretArnParam -Region $PrimaryRegion).Value',
-          '    Write-Host "Retrieved secret ARN: $secretArn"',
-          '    ',
-          '    # Get the actual password from Secrets Manager (secret is in primary region)',
+          '    # This workstation\'s own password; the secret allows reading only from this instance',
+          '    $secretArn = $AdminPasswordSecretArn',
+          '    Write-Host "Admin password secret: $secretArn"',
           '    $password = (Get-SECSecretValue -SecretId $secretArn -Region $PrimaryRegion).SecretString',
           '    ',
           '    # Set the Administrator password in-process, so no child process gets it',

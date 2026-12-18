@@ -40,7 +40,7 @@ const ACCOUNT = '123456789012';
 const PRIMARY = 'us-east-1';
 const KMS_KEY = `arn:aws:kms:${PRIMARY}:${ACCOUNT}:key/00000000-0000-0000-0000-000000000000`;
 const HUB_LAMBDAS = ['dcvSessionManager', 'dcvReadinessCheckWindows', 'dcvReadinessCheckLinux', 'dcvReadinessCheckMacos',
-  'dcvSessionCleanup', 'configureOntapCifs'];
+  'dcvSessionCleanup', 'configureOntapCifs', 'brokerClientRotation'];
 
 const HOSTED_ZONE = { id: 'Z0EXAMPLE0ZONE0ID', name: 'example.com' };
 
@@ -326,7 +326,9 @@ function cfnCalls(template: any, v: typeof VARIANTS[number]): Record<string, (id
           'lambda:TagResource', 'lambda:UntagResource', 'lambda:ListTags']),
         ['lambda:GetAccountSettings', '*'],
         ['iam:PassRole', resolve(r.Properties.Role), { 'iam:PassedToService': 'lambda.amazonaws.com' }],
-        ...(code.S3Bucket ? on(`arn:aws:s3:::${code.S3Bucket}/${code.S3Key}`, ['s3:GetObject', 's3:GetObjectVersion']) : []),
+        // The regional code bucket is owned by this account.
+        ...(code.S3Bucket ? on(`arn:aws:s3:::${code.S3Bucket}/${code.S3Key}`, ['s3:GetObject', 's3:GetObjectVersion'],
+          { 'aws:ResourceAccount': ACCOUNT }) : []),
       ];
     },
     'AWS::Lambda::Permission': (_, r) => {
@@ -374,6 +376,7 @@ function cfnCalls(template: any, v: typeof VARIANTS[number]): Record<string, (id
     'Custom::EmptyBucket': (_, r) => on(resolve(r.Properties.ServiceToken), ['lambda:InvokeFunction']),
     'Custom::LicenseConfiguration': (_, r) => on(resolve(r.Properties.ServiceToken), ['lambda:InvokeFunction']),
     'Custom::TlsCertReplication': (_, r) => on(resolve(r.Properties.ServiceToken), ['lambda:InvokeFunction']),
+    'Custom::BrokerClientRotation': (_, r) => on(resolve(r.Properties.ServiceToken), ['lambda:InvokeFunction']),
     // ---- gateway browser path (#103) ----
     'Custom::GatewayBrowserEniWait': (_, r) => on(resolve(r.Properties.ServiceToken), ['lambda:InvokeFunction']),
     'AWS::EC2::SecurityGroupEgress': () => onAny(['ec2:AuthorizeSecurityGroupEgress', 'ec2:RevokeSecurityGroupEgress',
@@ -525,8 +528,9 @@ describe.each(VARIANTS)('regional hub IAM ($productName, $region)', (v) => {
           if (s.Effect !== 'Allow') continue;
           for (const action of list(s.Action)) {
             for (const resource of list(s.Resource)) {
-              const ctx = { 'aws:RequestedRegion': requestRegion(action, resource, v.region), ...(s.Condition ? {
-                'iam:AWSServiceName': s.Condition.StringEquals['iam:AWSServiceName'] } : {}) };
+              // A conditional grant is checked with the values it requires.
+              const ctx = { 'aws:RequestedRegion': requestRegion(action, resource, v.region),
+                ...((s.Condition && s.Condition.StringEquals) || {}) };
               if (!allowed(boundary, action, resource, ctx)) outside.push(`${id}: ${action} on ${resource}`);
             }
           }
@@ -595,6 +599,37 @@ describe.each(VARIANTS)('regional hub IAM ($productName, $region)', (v) => {
       { 'aws:RequestedRegion': PRIMARY })).toBe(false);
   });
 
+  it('reads hub Lambda code only from a bucket this account owns', () => {
+    const code = `arn:aws:s3:::${v.acronym.toLowerCase()}-lambda-assets-${ACCOUNT}-${v.region}/lambda/x/0.zip`;
+    const hub = { 'aws:RequestedRegion': v.region };
+    expect(allowed(cfn, 's3:GetObject', code, { ...hub, 'aws:ResourceAccount': ACCOUNT })).toBe(true);
+    expect(allowed(cfn, 's3:GetObject', code, { ...hub, 'aws:ResourceAccount': '111122223333' })).toBe(false);
+    expect(allowed(cfn, 's3:GetObjectVersion', code, { ...hub, 'aws:ResourceAccount': '111122223333' })).toBe(false);
+  });
+
+  it('lets hub roles run commands only with AWS-RunShellScript on the hub broker', () => {
+    const hub = { 'aws:RequestedRegion': v.region };
+    const instance = `arn:aws:ec2:${v.region}:${ACCOUNT}:instance/i-0123456789abcdef0`;
+    const brokerTag = 'ssm:resourceTag/aws:autoscaling:groupName';
+    const broker = { ...hub, [brokerTag]: `${v.productName}-Regional-SessionManager-ASG` };
+    expect(allowed(boundary, 'ssm:SendCommand', `arn:aws:ssm:${v.region}::document/AWS-RunShellScript`, hub)).toBe(true);
+    expect(allowed(boundary, 'ssm:SendCommand', instance, broker)).toBe(true);
+    expect(allowed(boundary, 'ssm:SendCommand', instance, hub)).toBe(false);
+    expect(allowed(boundary, 'ssm:SendCommand', instance, { ...hub, [brokerTag]: `${v.productName}-Regional-ConnectionGateway-ASG` })).toBe(false);
+    expect(allowed(boundary, 'ssm:SendCommand', `arn:aws:ssm:${v.region}::document/AWS-RunPowerShellScript`, hub)).toBe(false);
+    expect(allowed(boundary, 'ssm:SendCommand', `arn:aws:ssm:${v.region}:${ACCOUNT}:document/${v.productName}-Windows-DCV-Install`, hub)).toBe(false);
+
+    const role = template.Resources.BrokerClientRotationRole;
+    expect(role).toBeDefined();
+    const statements = resolve(role.Properties.Policies)[0].PolicyDocument.Statement;
+    const runOn = statements.find((s: Statement & { Sid?: string }) => s.Sid === 'RunOnBrokerOnly');
+    expect(runOn.Condition).toEqual({ StringEquals: { [brokerTag]: `${v.productName}-Regional-SessionManager-ASG` } });
+    // Only the rotation role runs commands.
+    const senders = resources.filter(([, r]) => r.Type === 'AWS::IAM::Role' &&
+      JSON.stringify(r.Properties.Policies || []).includes('ssm:SendCommand')).map(([id]) => id);
+    expect(senders).toEqual(['BrokerClientRotationRole']);
+  });
+
   it('limits the gateway browser path to hub names, outside the primary Region', () => {
     const global = { 'aws:RequestedRegion': 'us-east-1' };
     const zone = 'arn:aws:route53:::hostedzone/Z0EXAMPLE0ZONE0ID';
@@ -634,6 +669,37 @@ describe.each(VARIANTS)('regional hub IAM ($productName, $region)', (v) => {
 
   it('fits each managed policy in the 6,144-character limit', () => {
     for (const doc of [cfnServices, cfnIam, cfnEdge, boundary]) expect(JSON.stringify(doc).length).toBeLessThanOrEqual(6144);
+  });
+});
+
+describe('RegionalHubStack template generator S3 grants', () => {
+  it('limits the regional Lambda asset bucket calls to buckets this account owns', () => {
+    const app = new cdk.App();
+    const env = { account: ACCOUNT, region: PRIMARY };
+    const tables = new cdk.Stack(app, 'Tables', { env });
+    const table = (id: string) => new dynamodb.Table(tables, id, {
+      partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
+    });
+    const stack = new RegionalHubStack(app, 'Hub', {
+      env, regionalHubsTable: table('Hubs'), amiTable: table('Amis'), workstationTable: table('Workstations'),
+      pascalCaseName: 'MediaResourceManager', acronym: 'MRM',
+    });
+    const statements: Statement[] = Object.values(Template.fromStack(stack).findResources('AWS::IAM::Policy'))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+    const assets = statements.filter(s => JSON.stringify(s.Resource).includes('-lambda-assets-'));
+    expect(assets.length).toBeGreaterThan(0);
+    const bucket = `arn:aws:s3:::mrm-lambda-assets-${ACCOUNT}-us-west-2`;
+    const doc = { Statement: assets };
+    const own = { 'aws:ResourceAccount': ACCOUNT };
+    const other = { 'aws:ResourceAccount': '111122223333' };
+    for (const [action, resource] of [['s3:PutObject', `${bucket}/lambda/x/0.zip`], ['s3:GetObject', `${bucket}/lambda/x/0.zip`],
+      ['s3:ListBucket', bucket], ['s3:PutEncryptionConfiguration', bucket], ['s3:PutBucketPublicAccessBlock', bucket]]) {
+      expect(`${action} ${allowed(doc, action, resource, own)}`).toBe(`${action} true`);
+      expect(`${action} ${allowed(doc, action, resource, other)}`).toBe(`${action} false`);
+    }
+    // CreateBucket can only make a bucket in the caller's own account.
+    expect(allowed(doc, 's3:CreateBucket', bucket, {})).toBe(true);
+    expect(allowed(doc, 's3:PutObject', `${bucket}/lambda/x/0.zip`, {})).toBe(false);
   });
 });
 

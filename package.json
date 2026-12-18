@@ -1,6 +1,6 @@
 {
   "name": "media-resource-manager",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "description": "Media Resource Manager - Amazon CDK application for managing EC2 workstations with Amazon DCV",
   "bin": {
     "media-resource-manager": "bin/media-resource-manager.js"
@@ -52,6 +52,9 @@
     "constructs": "^10.0.0"
   },
   "overrides": {
-    "js-yaml": "^3.15.2"
+    "js-yaml": "^3.15.2",
+    "glob": "^14.0.6",
+    "minimatch": "^11.0.10",
+    "test-exclude": "^7.0.1"
   }
 }

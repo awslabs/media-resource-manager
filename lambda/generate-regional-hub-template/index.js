@@ -171,16 +171,31 @@ async function lookupHostedZoneName(hostedZoneId) {
 
 // Copy Lambda assets from source bucket (us-east-1) to target region bucket
 // Returns the regional bucket name and keys for each Lambda
+//
+// Bucket names are global, so every call names this account as the expected
+// owner (ExpectedBucketOwner). A bucket of that name owned by another account
+// fails the call with 403, and the copy stops before any object is written.
 async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, accountId) {
+  if (!accountId) throw new Error('Account ID is required to check the Lambda asset bucket owner');
   const regionalBucketName = `${acronym.toLowerCase()}-lambda-assets-${accountId}-${targetRegion}`;
   const regionalS3 = new S3Client({ region: targetRegion });
+  const owner = { ExpectedBucketOwner: accountId };
   
-  // Ensure regional bucket exists
+  // Ensure regional bucket exists. Only a 404 creates it; any other error
+  // (403 for another owner, 301 or 400 for a bucket in another region) stops.
   try {
-    await regionalS3.send(new HeadBucketCommand({ Bucket: regionalBucketName }));
+    await regionalS3.send(new HeadBucketCommand({ Bucket: regionalBucketName, ...owner }));
     console.log(`Regional bucket ${regionalBucketName} already exists`);
   } catch (error) {
-    if (error.name === 'NotFound' || error.$metadata?.httpStatusCode === 404) {
+    const status = error.$metadata?.httpStatusCode;
+    if (status === 403) {
+      throw new Error(`Bucket ${regionalBucketName} is not owned by account ${accountId} or is not readable by this role. ` +
+        'Hub Lambda code is not copied to it. Check the bucket owner before you retry.');
+    }
+    if (status === 301 || error.name === 'PermanentRedirect') {
+      throw new Error(`Bucket ${regionalBucketName} exists outside ${targetRegion}. Hub Lambda code is not copied to it.`);
+    }
+    if (error.name === 'NotFound' || status === 404) {
       console.log(`Creating regional bucket ${regionalBucketName}`);
       
       // Create bucket (LocationConstraint not needed for us-east-1)
@@ -193,6 +208,7 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
       // Enable encryption
       await regionalS3.send(new PutBucketEncryptionCommand({
         Bucket: regionalBucketName,
+        ...owner,
         ServerSideEncryptionConfiguration: {
           Rules: [{ ApplyServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }]
         }
@@ -201,6 +217,7 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
       // Block public access
       await regionalS3.send(new PutPublicAccessBlockCommand({
         Bucket: regionalBucketName,
+        ...owner,
         PublicAccessBlockConfiguration: {
           BlockPublicAcls: true,
           BlockPublicPolicy: true,
@@ -225,9 +242,11 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
     
     try {
       // Read from source bucket (us-east-1)
+      // The CDK asset bucket is in this account too.
       const getResponse = await s3.send(new GetObjectCommand({
         Bucket: asset.bucket,
-        Key: asset.key
+        Key: asset.key,
+        ...owner
       }));
       
       // Convert stream to buffer
@@ -243,7 +262,8 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
         Bucket: regionalBucketName,
         Key: regionalKey,
         Body: body,
-        ContentType: 'application/zip'
+        ContentType: 'application/zip',
+        ...owner
       }));
       
       regionalAssets[name] = {
@@ -287,6 +307,10 @@ function getLambdaAssetLocations() {
     configureOntapCifs: {
       bucket: process.env.LAMBDA_ASSET_CONFIGURE_ONTAP_CIFS_BUCKET,
       key: process.env.LAMBDA_ASSET_CONFIGURE_ONTAP_CIFS_KEY,
+    },
+    brokerClientRotation: {
+      bucket: process.env.LAMBDA_ASSET_BROKER_CLIENT_ROTATION_BUCKET,
+      key: process.env.LAMBDA_ASSET_BROKER_CLIENT_ROTATION_KEY,
     },
   };
 }
@@ -425,6 +449,7 @@ exports.handler = async (event) => {
 
 // Exported for tests.
 exports.generateCloudFormationTemplate = generateCloudFormationTemplate;
+exports.copyLambdaAssetsToRegion = copyLambdaAssetsToRegion;
 
 function generateCloudFormationTemplate(config) {
   const {
@@ -726,8 +751,9 @@ function generateCloudFormationTemplate(config) {
           SecurityGroupIngress: [
             { IpProtocol: 'tcp', FromPort: 8443, ToPort: 8443, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV TCP from VPC' },
             { IpProtocol: 'udp', FromPort: 8443, ToPort: 8443, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV UDP from VPC' },
-            { IpProtocol: 'udp', FromPort: 8444, ToPort: 8444, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV QUIC from VPC' },
-            { IpProtocol: 'tcp', FromPort: 445, ToPort: 445, CidrIp: { Ref: 'VpcCidr' }, Description: 'SMB for FSx' }
+            { IpProtocol: 'udp', FromPort: 8444, ToPort: 8444, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV QUIC from VPC' }
+            // No SMB (445) ingress: workstations are SMB clients of FSx and
+            // open those connections outbound.
           ],
           Tags: [{ Key: 'Name', Value: { 'Fn::Sub': '${ProductName}-Regional-Workstation-SG' } }]
         }
@@ -948,17 +974,18 @@ function generateCloudFormationTemplate(config) {
               PolicyDocument: {
                 Version: '2012-10-17',
                 Statement: [
+                  // Workstation setup reads no product parameter: the
+                  // setup functions pass what it needs as document parameters.
                   {
-                    // Access regional SSM parameters
-                    Effect: 'Allow',
-                    Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                    Resource: { 'Fn::Sub': 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProductName}/*' }
-                  },
-                  {
-                    // Access primary region SSM parameters (for auto-login secret ARN lookup)
-                    Effect: 'Allow',
-                    Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                    Resource: { 'Fn::Sub': `arn:aws:ssm:${primaryRegion}:\${AWS::AccountId}:parameter/\${ProductName}/*` }
+                    // The broker's API client credentials, in this Region and
+                    // the primary Region, are for the Lambdas that call the
+                    // broker API. AmazonSSMManagedInstanceCore allows
+                    // ssm:GetParameter(s) on every parameter. Same statement
+                    // as brokerClientCredentialsDeny in lib/dcv-infrastructure-stack.ts.
+                    Sid: 'DenyBrokerClientCredentials',
+                    Effect: 'Deny',
+                    Action: ['ssm:GetParameter*'],
+                    Resource: { 'Fn::Sub': 'arn:aws:ssm:*:${AWS::AccountId}:parameter/${ProductName}/DCV/SessionManager/Client*' }
                   }
                 ]
               }
@@ -975,14 +1002,20 @@ function generateCloudFormationTemplate(config) {
               }
             },
             {
-              // Access to admin password secret in primary region for auto-login configuration
+              // Each workstation's own secrets in the primary Region: the SMB
+              // mount credentials (.../<instanceId>/SmbMount) and the admin
+              // password of a standalone workstation (.../<instanceId>/AdminPassword).
+              // Their resource policies allow only that instance.
               PolicyName: 'SecretsManagerAccess',
               PolicyDocument: {
                 Version: '2012-10-17',
                 Statement: [{
                   Effect: 'Allow',
                   Action: ['secretsmanager:GetSecretValue'],
-                  Resource: { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*` }
+                  Resource: [
+                    { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*/SmbMount-*` },
+                    { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*/AdminPassword-*` }
+                  ]
                 }]
               }
             }
@@ -3690,7 +3723,113 @@ function generateDcvLambdaResources(acronymLower, privateSubnetRefs, lambdaAsset
     };
   }
 
+  if (lambdaAssets.brokerClientRotation && lambdaAssets.brokerClientRotation.bucket) {
+    Object.assign(resources, generateBrokerClientRotationResources(acronymLower, privateSubnetRefs, lambdaAssets, productName, acronym, regionCode));
+  }
+
   return resources;
+}
+
+/**
+ * The hub's copy of lambda/broker-client-rotation and the custom resource
+ * that runs it on every hub create and update (CodeVersion is the hub code
+ * fingerprint). It replaces the hub broker's API client after the hub's
+ * roles have their new policies, and keeps the old clients when the new one
+ * doesn't work. It always answers CloudFormation with SUCCESS: the result is
+ * in /<ProductName>/DCV/BrokerClientRotation/LastResult and on the DCV page.
+ */
+function generateBrokerClientRotationResources(acronymLower, privateSubnetRefs, lambdaAssets, productName, acronym, regionCode) {
+  const parameter = (name) => ({ 'Fn::Sub': `arn:aws:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/\${ProductName}/${name}` });
+  return {
+    BrokerClientRotationRole: {
+      Type: 'AWS::IAM::Role',
+      Properties: {
+        RoleName: buildIamName(productName, acronym, 'BrokerRotation', 'Role', regionCode),
+        AssumeRolePolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [{ Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' }]
+        },
+        ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'],
+        Policies: [{
+          PolicyName: 'BrokerClientRotation',
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [
+              {
+                Sid: 'ReadBrokerClient',
+                Effect: 'Allow',
+                Action: ['ssm:GetParameter'],
+                Resource: ['Endpoint', 'ClientId', 'ClientPassword'].map(n => parameter(`DCV/SessionManager/${n}`))
+              },
+              {
+                Sid: 'RotationResult',
+                Effect: 'Allow',
+                Action: ['ssm:GetParameter', 'ssm:PutParameter'],
+                Resource: parameter('DCV/BrokerClientRotation/LastResult')
+              },
+              { Sid: 'FindBroker', Effect: 'Allow', Action: ['autoscaling:DescribeAutoScalingGroups'], Resource: '*' },
+              // Run Command: only AWS-RunShellScript, only on this hub's broker.
+              {
+                Sid: 'RunShellScriptDocument',
+                Effect: 'Allow',
+                Action: ['ssm:SendCommand'],
+                Resource: { 'Fn::Sub': 'arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript' }
+              },
+              {
+                Sid: 'RunOnBrokerOnly',
+                Effect: 'Allow',
+                Action: ['ssm:SendCommand'],
+                Resource: { 'Fn::Sub': 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*' },
+                Condition: { StringEquals: { 'ssm:resourceTag/aws:autoscaling:groupName': { Ref: 'SessionManagerASG' } } }
+              },
+              { Sid: 'ReadCommandResult', Effect: 'Allow', Action: ['ssm:GetCommandInvocation'], Resource: '*' }
+            ]
+          }
+        }]
+      }
+    },
+
+    BrokerClientRotationFunction: {
+      Type: 'AWS::Lambda::Function',
+      Properties: {
+        FunctionName: `${acronymLower}-regional-broker-client-rotation`,
+        Runtime: 'python3.12',
+        Handler: 'index.lambda_handler',
+        Role: { 'Fn::GetAtt': ['BrokerClientRotationRole', 'Arn'] },
+        Timeout: 300,
+        MemorySize: 256,
+        ReservedConcurrentExecutions: 2,
+        VpcConfig: {
+          SubnetIds: privateSubnetRefs,
+          SecurityGroupIds: [{ Ref: 'DcvLambdaSecurityGroup' }]
+        },
+        Environment: {
+          Variables: {
+            PASCAL_CASE_NAME: { Ref: 'ProductName' },
+            BROKER_ASG_NAME: { Ref: 'SessionManagerASG' },
+            HUB: 'true'
+          }
+        },
+        Code: {
+          S3Bucket: lambdaAssets.brokerClientRotation.bucket,
+          S3Key: lambdaAssets.brokerClientRotation.key
+        }
+      }
+    },
+
+    // After WorkstationRole (its Deny on the client parameters) and the
+    // broker. The ASG depends on the NAT gateway, so on stack delete this is
+    // deleted while the function can still answer CloudFormation.
+    BrokerClientRotation: {
+      Type: 'Custom::BrokerClientRotation',
+      DependsOn: ['WorkstationRole', 'SessionManagerASG', 'SessionManagerEndpointParameter'],
+      Properties: {
+        ServiceToken: { 'Fn::GetAtt': ['BrokerClientRotationFunction', 'Arn'] },
+        CodeVersion: process.env.TEMPLATE_VERSION || '',
+        RotationVersion: '1'
+      }
+    }
+  };
 }
 
 

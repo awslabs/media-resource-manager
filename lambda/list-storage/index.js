@@ -4,6 +4,7 @@
 const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { DynamoDBDocumentClient, ScanCommand, QueryCommand } = require('@aws-sdk/lib-dynamodb');
 const { requestSummary } = require('../shared/log-redact');
+const { requireAdmin } = require('../shared/authz');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
@@ -16,6 +17,10 @@ const corsHeaders = {
 
 exports.handler = async (event) => {
   console.log('ListStorage event:', JSON.stringify(requestSummary(event)));
+
+  // Storage is managed on the admin-only Storage and Filesystems pages.
+  const denial = requireAdmin(event);
+  if (denial) return denial;
   
   try {
     console.log('Starting DynamoDB query...');

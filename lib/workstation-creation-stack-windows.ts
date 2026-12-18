@@ -13,6 +13,8 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { regionalWorkstationPassRoleStatement } from './regional-workstation-role';
 import { invokeRegionalSessionManagerStatement, regionalSessionManagerFunctionName } from './regional-session-manager';
+import { adminPasswordSecretWriteStatements } from './dcv-infrastructure-stack';
+import { lambdaCodeWithShared } from './lambda-code';
 
 interface WorkstationCreationStackProps extends cdk.StackProps {
   productName: string;
@@ -744,15 +746,18 @@ export class WindowsWorkstationCreationStack extends cdk.Stack {
     const configureAutoLoginFunction = new lambda.Function(this, 'ConfigureAutoLoginFunction', {
       functionName: `${props.acronym.toLowerCase()}-autologin-configure-windows`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
-      code: lambda.Code.fromAsset('lambda/autologin-configure'),
+      ...lambdaCodeWithShared('autologin-configure'),
       reservedConcurrentExecutions: 20,
       environmentEncryption: props.dataEncryptionKey,
       environment: {
         PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
       },
       timeout: cdk.Duration.minutes(2),
     });
+    for (const statement of adminPasswordSecretWriteStatements(props.pascalCaseName, this.region, this.account)) {
+      configureAutoLoginFunction.addToRolePolicy(statement);
+    }
 
     // Lambda function to check auto-login configuration status
     const checkAutoLoginStatusFunction = new lambda.Function(this, 'CheckAutoLoginStatusFunction', {

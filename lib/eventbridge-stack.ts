@@ -46,9 +46,17 @@ export class EventBridgeStack extends cdk.Stack {
       environment: {
         WORKSTATION_TABLE_NAME: props.workstationTable.tableName,
         DCV_SESSION_MANAGER_FUNCTION_ARN: props.dcvSessionManagerFunctionArn,
+        // Defined in ApiStack; sends a pending logon script at start
+        SMB_MOUNT_MANAGER_FUNCTION: `${props.acronym.toLowerCase()}-fsx-mount-manager`,
       },
       code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/ec2-state-handler')),
     });
+
+    stateChangeHandler.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-fsx-mount-manager`],
+    }));
 
     // Grant DynamoDB permissions
     props.workstationTable.grantReadWriteData(stateChangeHandler);

@@ -3,6 +3,7 @@
 
 const { SSMClient, SendCommandCommand, GetParameterCommand } = require('@aws-sdk/client-ssm');
 const { DynamoDBClient, GetItemCommand } = require('@aws-sdk/client-dynamodb');
+const { putAdminPasswordSecret } = require('../shared/workstation-secrets');
 
 // Helper to create SSM client for specific region
 function getSSMClient(region) {
@@ -58,15 +59,13 @@ exports.handler = async (event) => {
         // Get Session Manager endpoint (regional for satellite regions, primary otherwise)
         const sessMgrDns = await getSessionManagerEndpoint(region, pascalCaseName);
         
-        // Admin password secret ARN is always in primary region
-        const primarySsm = new SSMClient();
-        const secretArnResult = await primarySsm.send(new GetParameterCommand({
-            Name: '/' + pascalCaseName + '/Workstation/StandaloneAdminPasswordSecretArn'
-        }));
+        // The workstation's own admin password, in its own secret in the
+        // primary Region (lambda/shared/workstation-secrets.js)
+        const adminPasswordSecretArn = await putAdminPasswordSecret(instanceId);
         
         parameters = {
             SessMgrDNS: [sessMgrDns],
-            AdminPasswordSecretArn: [secretArnResult.Parameter.Value]
+            AdminPasswordSecretArn: [adminPasswordSecretArn]
         };
         
         console.log(`Phase 1 parameters: SessMgrDNS=${sessMgrDns}`);

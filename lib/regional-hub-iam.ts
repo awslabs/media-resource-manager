@@ -123,8 +123,10 @@ function cfnServicesDocument(n: RegionalHubIamNames): iam.PolicyDocument {
       ]),
       // Logs resource policies are per account and region, not per resource.
       allow('LogsResourcePolicy', ['logs:DeleteResourcePolicy', 'logs:PutResourcePolicy'], ['*']),
-      // Lambda reads the hub function code with the caller's credentials.
-      allow('LambdaCode', ['s3:GetObject', 's3:GetObjectVersion'], [`arn:aws:s3:::${ac}-lambda-assets-${account}-*/*`]),
+      // Lambda reads the hub function code with the caller's credentials,
+      // only from a bucket this account owns (bucket names are global).
+      allow('LambdaCode', ['s3:GetObject', 's3:GetObjectVersion'], [`arn:aws:s3:::${ac}-lambda-assets-${account}-*/*`],
+        { StringEquals: { 'aws:ResourceAccount': account } }),
       allow('Ssm', [
         'ssm:AddTagsToResource', 'ssm:CreateDocument', 'ssm:DeleteDocument', 'ssm:DeleteParameter', 'ssm:DescribeDocument',
         'ssm:GetDocument', 'ssm:GetParameter', 'ssm:GetParameters', 'ssm:ListTagsForResource', 'ssm:PutParameter',
@@ -277,7 +279,7 @@ export function regionalHubBoundaryDocument(n: RegionalHubIamNames): iam.PolicyD
   const statements = [
     // The AWS managed policies hub roles attach (SSM agent, CloudWatch agent,
     // Lambda logging and VPC access), plus the read and agent calls the hub
-    // roles' own policies make. No ssm:SendCommand and no IAM writes.
+    // roles' own policies make. No IAM writes. ssm:SendCommand only as below.
     allow('AgentsAndReads', [
       'cloudwatch:PutMetricData', 'cloudwatch:PutProfileRecords',
       'ec2:AssignPrivateIpAddresses', 'ec2:CreateNetworkInterface', 'ec2:DeleteNetworkInterface', 'ec2:Describe*',
@@ -291,6 +293,13 @@ export function regionalHubBoundaryDocument(n: RegionalHubIamNames): iam.PolicyD
       'ssmmessages:*', 'xray:GetSamplingRules', 'xray:GetSamplingStatisticSummaries', 'xray:GetSamplingTargets',
       'xray:PutTelemetryRecords', 'xray:PutTraceSegments',
     ], ['*']),
+    // Broker API client rotation: AWS-RunShellScript on the hub's Session
+    // Manager broker only (its Auto Scaling group), and reading the result.
+    allow('BrokerRotationDocument', ['ssm:SendCommand'], ['arn:aws:ssm:*::document/AWS-RunShellScript']),
+    allow('BrokerRotationInstances', ['ssm:SendCommand'], [`arn:aws:ec2:*:${account}:instance/*`], {
+      StringEquals: { 'ssm:resourceTag/aws:autoscaling:groupName': `${pn}-Regional-SessionManager-ASG` },
+    }),
+    allow('BrokerRotationReads', ['autoscaling:DescribeAutoScalingGroups', 'ssm:GetCommandInvocation'], ['*']),
     // macOS license configuration (custom resource in the hub).
     allow('LicenseManager', [
       'license-manager:CreateLicenseConfiguration', 'license-manager:DeleteLicenseConfiguration',

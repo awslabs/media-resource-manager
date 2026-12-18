@@ -13,6 +13,7 @@ export const REGIONAL_HUB_LAMBDAS = [
   'dcv-readiness-check-macos',
   'dcv-session-cleanup',
   'configure-ontap-cifs',
+  'broker-client-rotation',
 ];
 
 const LAMBDA_ROOT = path.join(__dirname, '..', 'lambda');

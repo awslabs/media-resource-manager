@@ -17,8 +17,24 @@ const codeLines = runCommand.map((l) => l.trim()).filter((l) => l && !l.startsWi
 const indexOf = (re: RegExp) => codeLines.findIndex((l) => re.test(l));
 
 describe('windows-autologin-configure document', () => {
-  test('takes no password parameter', () => {
-    expect(Object.keys(doc.parameters).sort()).toEqual(['PascalCaseName', 'PrimaryRegion']);
+  test('takes no password parameter, only the secret ARN and the Region', () => {
+    expect(Object.keys(doc.parameters).sort()).toEqual(['AdminPasswordSecretArn', 'PrimaryRegion']);
+  });
+
+  test('reads the workstation\'s own secret from its ARN parameter, not the product-wide one', () => {
+    expect(script).toMatch(/\$secretArn = \$AdminPasswordSecretArn/);
+    expect(script).not.toMatch(/StandaloneAdminPassword|Get-SSMParameter/);
+  });
+
+  test('parameter patterns accept a secret ARN and a Region and nothing that breaks the script quoting', () => {
+    const arnPattern = new RegExp(doc.parameters.AdminPasswordSecretArn.allowedPattern);
+    const regionPattern = new RegExp(doc.parameters.PrimaryRegion.allowedPattern);
+    expect(arnPattern.test('arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Workstation/i-0123456789abcdef0/AdminPassword-AbCdEf')).toBe(true); // pragma: allowlist secret
+    expect(regionPattern.test('us-east-1')).toBe(true);
+    for (const bad of ['arn:aws:secretsmanager:us-east-1:123456789012:secret:x"; Remove-Item C:\\', 'arn:aws:secretsmanager:us-east-1:123456789012:secret:$(whoami)', '']) {
+      expect(arnPattern.test(bad)).toBe(false);
+    }
+    expect(regionPattern.test('us-east-1"')).toBe(false);
   });
 
   test('reads the password from Secrets Manager on the instance', () => {
@@ -64,13 +80,13 @@ describe('windows-autologin-configure document', () => {
 });
 
 describe('autologin-configure Lambda', () => {
-  test('sends only the prefix and Region as Run Command parameters', () => {
+  test('sends only the secret ARN and Region as Run Command parameters', () => {
     const fs = require('fs');
     const path = require('path');
     const src: string = fs.readFileSync(path.join(__dirname, '..', 'lambda', 'autologin-configure', 'index.js'), 'utf8');
     const params = src.match(/Parameters:\s*\{([^}]*)\}/);
     expect(params).not.toBeNull();
     const keys = Array.from(params![1].matchAll(/(\w+):/g)).map((m) => m[1]).sort();
-    expect(keys).toEqual(['PascalCaseName', 'PrimaryRegion']);
+    expect(keys).toEqual(['AdminPasswordSecretArn', 'PrimaryRegion']);
   });
 });

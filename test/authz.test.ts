@@ -29,9 +29,18 @@ describe('getCallerIdentity', () => {
     expect(identity).toEqual({
       username: null,
       isAdmin: false,
+      federated: false,
       email: null,
       tokenType: null
     });
+  });
+
+  it('reads federated only from the exact "true" (or boolean true)', () => {
+    expect(getCallerIdentity(eventFor({ username: 'a', federated: 'true' })).federated).toBe(true);
+    expect(getCallerIdentity(eventFor({ username: 'a', federated: true })).federated).toBe(true);
+    expect(getCallerIdentity(eventFor({ username: 'a', federated: 'false' })).federated).toBe(false);
+    expect(getCallerIdentity(eventFor({ username: 'a', federated: '1' })).federated).toBe(false);
+    expect(getCallerIdentity(eventFor({ username: 'a' })).federated).toBe(false);
   });
 
   it('treats the string "true" as admin (API Gateway serialisation)', () => {

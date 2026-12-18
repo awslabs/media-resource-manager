@@ -22,11 +22,13 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as stepfunctions from 'aws-cdk-lib/aws-stepfunctions';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { StorageStack } from './storage-stack';
 import { DataSyncStack } from './datasync-stack';
 import { lambdaCodeWithShared } from './lambda-code';
 import { regionalHubTemplateVersion } from './regional-hub-version';
+import { CLIENT_WRITE_ATTRIBUTES } from './constructs/auth-construct';
 
 export interface ApiStackProps extends cdk.StackProps {
   productName: string;
@@ -71,10 +73,16 @@ export interface ApiStackProps extends cdk.StackProps {
    * ARN of the AD service-account secret. Populated by `IdentityConstruct`
    * from `/${pascalCaseName}/Identity/AdServiceAccountSecretArn` — MRM-managed
    * ResourceAdmin secret in `AdMode=managed`, customer-supplied secret ARN
-   * in `AdMode=connector`. The FSx SMB mount manager Lambda needs to read
-   * this secret when mounting FSx to a non-domain-joined workstation.
+   * in `AdMode=connector`.
    */
   adServiceAccountSecretArn: string;
+  /**
+   * ARN of the FSx share account secret (`IdentityConstruct`
+   * `fsxShareAccountSecretArn`): MRM-managed in `AdMode=managed`, optional
+   * and customer-supplied in `AdMode=connector`. The FSx SMB mount manager
+   * writes only this account to standalone workstations' mount secrets.
+   */
+  fsxShareAccountSecretArn?: string;
 }
 
 export class ApiStack extends cdk.Stack {
@@ -479,7 +487,8 @@ export class ApiStack extends cdk.Stack {
         'ds:*',
         'ds-data:*',
         'ssm:GetParameter',
-        'cognito-idp:AdminGetUser'
+        'cognito-idp:AdminGetUser',
+        'cognito-idp:AdminListGroupsForUser'
       ],
       resources: ['*']
     }));
@@ -724,6 +733,9 @@ export class ApiStack extends cdk.Stack {
         // Join Domain default the console uses when it creates a Windows
         // workstation; used for records that predate the joinDomain field.
         DEFAULT_WINDOWS_JOIN_DOMAIN: props.useCognitoAuth === false ? 'true' : 'false',
+        // Standalone workstations mount FSx for Windows with this account
+        // only; empty means they don't mount FSx for Windows storage.
+        FSX_SHARE_ACCOUNT_SECRET_ARN: props.fsxShareAccountSecretArn || '', // pragma: allowlist secret
       }
     });
 
@@ -753,22 +765,16 @@ export class ApiStack extends cdk.Stack {
       resources: ['*'],
     }));
 
-    // Grant access to Secrets Manager for AD credentials (for non-domain-joined
-    // workstations) and ONTAP credentials for FSxN storage (which may be in
-    // regional hubs).
-    //
-    // The `/Identity/*` wildcard covers MRM's ResourceAdmin secret in
-    // AdMode=managed. The explicit `adServiceAccountSecretArn` covers the
-    // customer-supplied secret in AdMode=connector, which lives at an arbitrary
-    // path outside the /Identity namespace.
+    // Grant access to Secrets Manager for the FSx share account (FSx for
+    // Windows on standalone workstations) and ONTAP credentials for FSxN
+    // storage (which may be in regional hubs). The AD service account is not
+    // granted: it never goes to a workstation.
     fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
       resources: [
-        // AD credentials in primary region (managed-mode ResourceAdmin secret)
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Identity/*`,
-        // AD service-account secret (mode-agnostic; customer-supplied in connector mode)
-        props.adServiceAccountSecretArn,
+        // FSx share account (MRM-managed or customer-supplied)
+        ...(props.fsxShareAccountSecretArn ? [props.fsxShareAccountSecretArn] : []),
         // Storage credentials in primary region
         `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Storage/*`,
         // Storage credentials in any region (for regional FSxN storage)
@@ -795,14 +801,14 @@ export class ApiStack extends cdk.Stack {
       ],
     }));
     fsxSmbMountManagerFunction.addEnvironment('ACRONYM', props.acronym);
-
-    // Grant the mode-agnostic SSM pointer to the service-account secret ARN.
-    // The Lambda reads this to resolve the actual secret ARN at runtime.
+    // On workstation delete (removeInstance) it also deletes the workstation's
+    // admin password secret (/<ProductName>/Workstation/<instanceId>/AdminPassword).
     fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
-      actions: ['ssm:GetParameter'],
+      actions: ['secretsmanager:DeleteSecret'],
       resources: [
-        `arn:aws:ssm:${this.region}:${this.account}:parameter/${props.pascalCaseName}/Identity/AdServiceAccountSecretArn`,
+        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword-*`,
+        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword`,
       ],
     }));
 
@@ -812,6 +818,17 @@ export class ApiStack extends cdk.Stack {
       actions: ['fsx:DescribeStorageVirtualMachines'],
       resources: ['*'],
     }));
+
+    // Rewrites every Windows workstation's SMB mount secret on deploy.
+    // Change Version to re-sync them again on a later deploy.
+    const smbMountSecretResyncProvider = new cr.Provider(this, 'SmbMountSecretResyncProvider', {
+      onEventHandler: fsxSmbMountManagerFunction,
+    });
+    new cdk.CustomResource(this, 'SmbMountSecretResync', {
+      serviceToken: smbMountSecretResyncProvider.serviceToken,
+      // '2': also marks stopped workstations so they get the logon script at start.
+      properties: { Version: '2' },
+    });
 
     // Workstation Management Lambda function
     const workstationManagerFunction = new lambda.Function(this, 'WorkstationManagerFunction', {
@@ -836,6 +853,10 @@ export class ApiStack extends cdk.Stack {
         ),
         AMI_TABLE_NAME: props.amiTable.tableName,
         REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
+        // Defined in DcvInfrastructureStack (addWorkstationS3Access)
+        WORKSTATION_S3_ACCESS_FUNCTION: `${props.acronym.toLowerCase()}-workstation-s3-access`,
+        // Defined in StorageStack; rewrites the FSx for ONTAP NFS export rules
+        ONTAP_ACCESS_SYNC_FUNCTION: `${props.acronym.toLowerCase()}-configure-ontap-cifs`,
       },
       role: lambdaRole,
       timeout: cdk.Duration.minutes(5),
@@ -848,6 +869,16 @@ export class ApiStack extends cdk.Stack {
       effect: iam.Effect.ALLOW,
       actions: ['lambda:InvokeFunction'],
       resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-nfs-mount-manager`],
+    }));
+    workstationManagerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-workstation-s3-access`],
+    }));
+    workstationManagerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-configure-ontap-cifs`],
     }));
 
     // ─── Volume Manager — Lambda durable function ─────────────────────────────
@@ -1098,6 +1129,8 @@ export class ApiStack extends cdk.Stack {
 
     // Store reference for other stacks
     this.dcvSessionManagerFunction = dcvSessionManagerFunction;
+
+    const brokerClientRotationFunction = this.addBrokerClientRotation(props, workstationSecurityGroup);
 
     // CORS: Deployed with a permissive wildcard so the API works immediately after CDK deploy.
     // The cors-updater Lambda tightens this to the specific frontend URL when it runs:
@@ -1935,6 +1968,13 @@ export class ApiStack extends cdk.Stack {
     const dcvIntegration = integrate(dcvSessionManagerAlias);
     dcvResource.addMethod('POST', dcvIntegration, { authorizer });
 
+    // Broker API client rotation (admin only, checked in the function):
+    // GET the last result per Region, POST to rotate every Region.
+    const brokerCredentialsResource = dcvResource.addResource('broker-credentials');
+    const brokerCredentialsIntegration = integrate(brokerClientRotationFunction);
+    brokerCredentialsResource.addMethod('GET', brokerCredentialsIntegration, { authorizer });
+    brokerCredentialsResource.addMethod('POST', brokerCredentialsIntegration, { authorizer });
+
     // Store API endpoint in SSM Parameter Store for MCS module integration
     // Lambda function to update CORS when frontend URL parameter changes
     const corsUpdaterFunction = new lambda.Function(this, 'CorsUpdaterFunction', {
@@ -1948,6 +1988,8 @@ export class ApiStack extends cdk.Stack {
       environment: {
         API_ID: this.api.restApiId,
         PASCAL_CASE_NAME: props.pascalCaseName,
+        // WriteAttributes it sets on the app client with the callback URLs
+        ENFORCED_WRITE_ATTRIBUTES: CLIENT_WRITE_ATTRIBUTES.join(','),
       }
     });
 
@@ -2030,5 +2072,103 @@ export class ApiStack extends cdk.Stack {
       value: this.api.url,
       description: 'Workstation Management API URL',
     });
+  }
+
+  /**
+   * DCV Session Manager broker API client rotation
+   * (lambda/broker-client-rotation). It registers a new client on the broker
+   * with Run Command, checks it gets a token, then unregisters the old ones.
+   * It runs on deploy (custom resource below, after the workstation stacks)
+   * and from the DCV page (/dcv/broker-credentials, admins), where it also
+   * invokes each regional hub's copy.
+   */
+  private addBrokerClientRotation(props: ApiStackProps, workstationSecurityGroup: ec2.ISecurityGroup): lambda.Function {
+    const acronym = props.acronym.toLowerCase();
+    const functionName = `${acronym}-broker-client-rotation`;
+    const brokerAsgName = ssm.StringParameter.valueForStringParameter(this, `/${props.pascalCaseName}/DCV/SessionManager/AsgName`);
+    const fn = new lambda.Function(this, 'BrokerClientRotationFunction', {
+      functionName,
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: 'index.lambda_handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/broker-client-rotation')),
+      // A console run waits for the hubs' copies (5 minutes each, in parallel).
+      timeout: cdk.Duration.minutes(10),
+      memorySize: 256,
+      // A console run, the deploy custom resource and the page's status reads.
+      reservedConcurrentExecutions: 3,
+      // A console run is an asynchronous invoke; don't repeat it on its own.
+      retryAttempts: 0,
+      description: 'Rotates the DCV Session Manager broker API client',
+      vpc: props.vpc,
+      securityGroups: [workstationSecurityGroup],
+      environmentEncryption: props.dataEncryptionKey,
+      environment: {
+        PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
+        AWS_ACCOUNT_ID: this.account,
+        BROKER_ASG_NAME: brokerAsgName,
+        REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
+      },
+    });
+
+    const parameter = (region: string, name: string) =>
+      `arn:aws:ssm:${region}:${this.account}:parameter/${props.pascalCaseName}/${name}`;
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadBrokerClient',
+      actions: ['ssm:GetParameter'],
+      resources: ['Endpoint', 'ClientId', 'ClientPassword'].map(n => parameter(this.region, `DCV/SessionManager/${n}`)),
+    }));
+    // Each Region's last result: written by that Region's copy, or here when a
+    // hub's copy can't run; read for the DCV page.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RotationResults',
+      actions: ['ssm:GetParameter', 'ssm:PutParameter'],
+      resources: [parameter('*', 'DCV/BrokerClientRotation/LastResult')],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'FindBroker',
+      actions: ['autoscaling:DescribeAutoScalingGroups'],
+      resources: ['*'],
+    }));
+    // Run Command: only AWS-RunShellScript, only on the broker's instances.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RunShellScriptDocument',
+      actions: ['ssm:SendCommand'],
+      resources: [`arn:aws:ssm:${this.region}::document/AWS-RunShellScript`],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RunOnBrokerOnly',
+      actions: ['ssm:SendCommand'],
+      resources: [`arn:aws:ec2:${this.region}:${this.account}:instance/*`],
+      conditions: { StringEquals: { 'ssm:resourceTag/aws:autoscaling:groupName': brokerAsgName } },
+    }));
+    // No resource-level permissions.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadCommandResult',
+      actions: ['ssm:GetCommandInvocation'],
+      resources: ['*'],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RotateHubsAndStartRun',
+      actions: ['lambda:InvokeFunction'],
+      resources: [
+        `arn:aws:lambda:*:${this.account}:function:${acronym}-regional-broker-client-rotation`,
+        `arn:aws:lambda:${this.region}:${this.account}:function:${functionName}`,
+      ],
+    }));
+    props.regionalHubsTable.grantReadData(fn);
+    if (props.dataEncryptionKey) {
+      props.dataEncryptionKey.grantDecrypt(fn);
+    }
+
+    // Rotates the primary Region's client on deploy. It deploys after the
+    // workstation stacks, so the client is replaced after their roles change.
+    // Change Version to rotate again on a later deploy.
+    const provider = new cr.Provider(this, 'BrokerClientRotationProvider', { onEventHandler: fn });
+    new cdk.CustomResource(this, 'BrokerClientRotation', {
+      serviceToken: provider.serviceToken,
+      properties: { Version: '1' },
+    });
+    return fn;
   }
 }

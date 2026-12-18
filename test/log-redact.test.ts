@@ -158,7 +158,11 @@ describe('Lambdas that use lambda/shared', () => {
   const usesShared = fs.readdirSync(LAMBDA_DIR)
     .filter(dir => fs.existsSync(path.join(LAMBDA_DIR, dir, 'index.js')))
     .filter(dir => fs.readFileSync(path.join(LAMBDA_DIR, dir, 'index.js'), 'utf8').includes("require('../shared/"));
-  const cdkSource = ['api-stack.ts', 'datasync-stack.ts', 'storage-stack.ts']
+  const cdkSource = [
+    'api-stack.ts', 'datasync-stack.ts', 'storage-stack.ts',
+    'workstation-creation-stack-windows.ts', 'workstation-creation-stack-linux.ts',
+    'workstation-creation-stack-macos.ts', 'workstation-start-stack.ts',
+  ]
     .map(file => fs.readFileSync(path.join(__dirname, '..', 'lib', file), 'utf8'))
     .join('\n');
 

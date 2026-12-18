@@ -5,7 +5,7 @@ const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { DynamoDBDocumentClient, ScanCommand, UpdateCommand, GetCommand } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, GetParameterCommand, PutParameterCommand } = require('@aws-sdk/client-ssm');
 const { DirectoryServiceClient, DescribeDirectoriesCommand } = require('@aws-sdk/client-directory-service');
-const { requireAdmin } = require('../shared/authz');
+const { requireAdmin, isAssignee } = require('../shared/authz');
 
 const dynamoClient = new DynamoDBClient({});
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
@@ -576,30 +576,10 @@ exports.handler = async (event) => {
         };
       }
       
-      // Check if user has access to this workstation (admin or assigned user)
-      const userIdForCheck = currentUserId?.includes('@') ? currentUserId.split('@')[0] : currentUserId;
-      const assignedId = workstation.Item.assignedUserId || '';
-      // Normalize both IDs: strip IdP prefixes (IdentityCenter_, Okta_, etc.) and compare case-insensitively
-      const normalizeUserId = (id) => {
-        if (!id) return '';
-        let normalized = id;
-        // Strip known IdP prefixes
-        const knownPrefixes = ['IdentityCenter_', 'Okta_', 'SAML_', 'AzureAD_', 'EntraID_', 'AmazonFederate_'];
-        for (const prefix of knownPrefixes) {
-          if (normalized.startsWith(prefix)) {
-            normalized = normalized.substring(prefix.length);
-            break;
-          }
-        }
-        // Strip @domain for comparison
-        if (normalized.includes('@')) {
-          normalized = normalized.split('@')[0];
-        }
-        return normalized.toLowerCase();
-      };
+      // Check if user has access to this workstation (admin or assigned user).
       // Same response as a missing workstation, so a non-admin can't tell
       // whether an instance ID belongs to someone else.
-      if (!isAdmin && normalizeUserId(assignedId) !== normalizeUserId(currentUserId)) {
+      if (!isAdmin && !isAssignee(event, workstation.Item.assignedUserId)) {
         return {
           statusCode: 404,
           headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -645,7 +625,6 @@ exports.handler = async (event) => {
 
   async function cancelKeepAlive(instanceId, event) {
     const authorizerContext = event.requestContext?.authorizer || {};
-    const currentUserId = authorizerContext.username;
     const isAdmin = authorizerContext.isAdmin === 'true';
     
     try {
@@ -663,27 +642,9 @@ exports.handler = async (event) => {
         };
       }
       
-      // Check if user has access (admin or assigned user)
-      const userIdForCheck = currentUserId?.includes('@') ? currentUserId.split('@')[0] : currentUserId;
-      const assignedId = workstation.Item.assignedUserId || '';
-      // Normalize both IDs: strip IdP prefixes (IdentityCenter_, Okta_, etc.) and compare case-insensitively
-      const normalizeUserId = (id) => {
-        if (!id) return '';
-        let normalized = id;
-        const knownPrefixes = ['IdentityCenter_', 'Okta_', 'SAML_', 'AzureAD_', 'EntraID_', 'AmazonFederate_'];
-        for (const prefix of knownPrefixes) {
-          if (normalized.startsWith(prefix)) {
-            normalized = normalized.substring(prefix.length);
-            break;
-          }
-        }
-        if (normalized.includes('@')) {
-          normalized = normalized.split('@')[0];
-        }
-        return normalized.toLowerCase();
-      };
+      // Check if user has access (admin or assigned user).
       // Same response as a missing workstation (see setKeepAlive).
-      if (!isAdmin && normalizeUserId(assignedId) !== normalizeUserId(currentUserId)) {
+      if (!isAdmin && !isAssignee(event, workstation.Item.assignedUserId)) {
         return {
           statusCode: 404,
           headers: { 'Content-Type': 'application/json', ...corsHeaders },

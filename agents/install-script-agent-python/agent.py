@@ -1265,17 +1265,21 @@ stepfunctions = boto3.client('stepfunctions', region_name=AWS_REGION)
 # ============================================================================
 
 @tool
-def send_stepfunctions_callback(task_token: str, result_data: str) -> str:
+def send_stepfunctions_callback(result_data: str) -> str:
     """
     Send success callback to Step Functions with processed data.
     
     Args:
-        task_token: The Step Functions task token
         result_data: JSON string with the result data
     
     Returns:
         Status message
     """
+    # The task token comes from the invocation payload (set_task_token), and
+    # is kept out of the prompt and the tool arguments.
+    task_token = _current_task_token
+    if not task_token:
+        return "No Step Functions callback is expected for this request"
     try:
         # Parse the result data to ensure it's valid JSON
         parsed_result = json.loads(result_data)
@@ -1350,7 +1354,7 @@ You have access to these tools:
 9. **get_current_timestamp** - Get current ISO timestamp
 
 10. **send_stepfunctions_callback** - Send completion callback to Step Functions
-    - REQUIRED when a taskToken is provided
+    - REQUIRED when the request asks for a callback
     - Call this at the END of your workflow with the final result
     - Include the script, category, and description in the callback
 
@@ -1489,9 +1493,9 @@ def invoke(payload, context=None):
         # Extract task token if provided (for Step Functions callback)
         task_token = payload.get('taskToken') if payload else None
         
-        # Set task token for heartbeat sending during long operations
-        if task_token:
-            set_task_token(task_token)
+        # Set task token for heartbeats and the callback tool (None clears a
+        # token left from an earlier invocation)
+        set_task_token(task_token)
         
         # Set execution ID for progress updates
         execution_id = payload.get('executionId', '') if payload else ''
@@ -1521,7 +1525,6 @@ def invoke(payload, context=None):
             if task_token:
                 callback_instruction = f"""
 6. IMPORTANT: At the very end, you MUST call send_stepfunctions_callback with:
-   - task_token: "{task_token}"
    - result_data: A JSON string containing {{"status": "success" or "failed", "script": "the generated script", "softwareId": "{software_id}", "softwareName": "{software_name}", "platform": "{platform}"}}
    
 This callback is REQUIRED to complete the workflow."""

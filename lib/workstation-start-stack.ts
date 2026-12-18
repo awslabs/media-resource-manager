@@ -11,6 +11,8 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { adminPasswordSecretWriteStatements } from './dcv-infrastructure-stack';
+import { lambdaCodeWithShared } from './lambda-code';
 
 export interface WorkstationStartStackProps extends cdk.StackProps {
   productName: string;
@@ -40,6 +42,8 @@ export class WorkstationStartStack extends cdk.Stack {
       description: "Step Functions workflow for workstation startup and initialization processes"
     });
 
+    const smbMountManagerFunctionName = `${props.acronym.toLowerCase()}-fsx-mount-manager`;
+
     // Lambda function to start instance and update DCV status
     const startInstanceFunction = new lambda.Function(this, 'StartInstanceFunction', {
       functionName: `${props.acronym.toLowerCase()}-start-instance`,
@@ -52,6 +56,9 @@ export class WorkstationStartStack extends cdk.Stack {
         // Join Domain default the console uses when it creates a Windows
         // workstation; used for records that predate the joinDomain field.
         DEFAULT_WINDOWS_JOIN_DOMAIN: props.useCognitoAuth === false ? 'true' : 'false',
+        // Defined in ApiStack; sends a regional hub workstation its pending
+        // logon script at start (ec2-state-handler does it in this Region).
+        SMB_MOUNT_MANAGER_FUNCTION: smbMountManagerFunctionName,
       },
       timeout: cdk.Duration.minutes(2),
     });
@@ -61,6 +68,12 @@ export class WorkstationStartStack extends cdk.Stack {
       effect: iam.Effect.ALLOW,
       actions: ['ec2:StartInstances', 'ec2:DescribeInstances'],
       resources: ['*'],
+    }));
+
+    startInstanceFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${smbMountManagerFunctionName}`],
     }));
 
     startInstanceFunction.addToRolePolicy(new iam.PolicyStatement({
@@ -136,14 +149,17 @@ export class WorkstationStartStack extends cdk.Stack {
     const configureWindowsAutologinFunction = new lambda.Function(this, 'ConfigureWindowsAutologinFunction', {
       functionName: `${props.acronym.toLowerCase()}-autologin-configure-windows-start`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
+      ...lambdaCodeWithShared('autologin-configure'),
       reservedConcurrentExecutions: 20,
-      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/autologin-configure')),
       environment: {
         PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
       },
       timeout: cdk.Duration.seconds(30),
     });
+    for (const statement of adminPasswordSecretWriteStatements(props.pascalCaseName, this.region, this.account)) {
+      configureWindowsAutologinFunction.addToRolePolicy(statement);
+    }
 
     configureWindowsAutologinFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,

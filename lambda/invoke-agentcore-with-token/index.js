@@ -67,7 +67,7 @@ exports.handler = async (event) => {
       isDraftMode: requestData.isDraftMode ?? false,
     };
 
-    console.log('Agent payload:', JSON.stringify(agentPayload, null, 2));
+    console.log('Agent payload:', JSON.stringify({ ...agentPayload, taskToken: '[REDACTED]' }, null, 2));
 
     // Invoke the AgentCore runtime
     const command = new InvokeAgentRuntimeCommand({
