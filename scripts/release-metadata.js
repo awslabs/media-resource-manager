@@ -40,6 +40,7 @@ const HUB_PATHS = [
   'lambda/dcv-readiness-check-macos',
   'lambda/dcv-session-cleanup',
   'lambda/configure-ontap-cifs',
+  'lambda/broker-client-rotation',
   'ssm-documents',
   'user-data',
 ];

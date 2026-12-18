@@ -3,6 +3,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { REGIONAL_HUB_LAMBDAS } from '../lib/regional-hub-version';
 
 /**
  * releases.json is read by scripts/upgrade.sh at the target tag. Every entry
@@ -49,5 +50,13 @@ describe('releases.json', () => {
     expect(released.length).toBeGreaterThan(0);
     const versions = new Set(releases.map(r => r.version));
     expect(released.filter(v => !versions.has(v))).toEqual([]);
+  });
+});
+
+describe('scripts/release-metadata.js', () => {
+  test('exports every regional hub Lambda folder for the hub fingerprint', () => {
+    const script = fs.readFileSync(path.join(ROOT, 'scripts', 'release-metadata.js'), 'utf8');
+    const hubPaths = script.slice(script.indexOf('const HUB_PATHS'), script.indexOf('];', script.indexOf('const HUB_PATHS')));
+    expect(REGIONAL_HUB_LAMBDAS.filter(dir => !hubPaths.includes(`'lambda/${dir}'`))).toEqual([]);
   });
 });
