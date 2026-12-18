@@ -164,3 +164,27 @@ describe('LinuxWorkstationCreationStack console session check', () => {
     expect(writes).toEqual([]);
   });
 });
+
+describe('Linux run-command function', () => {
+  it('is packaged with lambda/shared and may write only per-workstation admin password secrets', () => {
+    const template = synth();
+    const fns = template.findResources('AWS::Lambda::Function', { Properties: { FunctionName: 'mrm-ssm-command-run-linux' } });
+    const [fn] = Object.values(fns);
+    expect(fn.Properties.Handler).toBe('ssm-command-run-linux/index.handler');
+    expect(fn.Properties.Environment.Variables).toEqual(expect.objectContaining({ PASCAL_CASE_NAME: 'MediaResourceManager', ACRONYM: 'MRM' }));
+
+    const secretStatements = statementsFor(template, 'mrm-ssm-command-run-linux')
+      .filter((st: any) => [st.Action].flat().some((a: string) => a.startsWith('secretsmanager:')));
+    expect(secretStatements).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        Action: ['secretsmanager:CreateSecret', 'secretsmanager:PutResourcePolicy', 'secretsmanager:PutSecretValue'],
+        Resource: [
+          'arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Workstation/*/AdminPassword-*', // pragma: allowlist secret
+          'arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Workstation/*/AdminPassword', // pragma: allowlist secret
+        ],
+      }),
+      expect.objectContaining({ Action: 'secretsmanager:GetRandomPassword', Resource: '*' }),
+    ]));
+    expect(JSON.stringify(secretStatements)).not.toMatch(/GetSecretValue|StandaloneAdminPassword/);
+  });
+});

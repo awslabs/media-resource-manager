@@ -13,6 +13,8 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { regionalWorkstationPassRoleStatement } from './regional-workstation-role';
+import { adminPasswordSecretWriteStatements, brokerClientCredentialsDeny } from './dcv-infrastructure-stack';
+import { lambdaCodeWithShared } from './lambda-code';
 
 interface MacOSWorkstationCreationStackProps extends cdk.StackProps {
   productName: string;
@@ -51,12 +53,19 @@ export class MacOSWorkstationCreationStack extends cdk.Stack {
       description: 'IAM role for macOS workstations to access Secrets Manager and SSM',
     });
 
-    // Allow reading the standalone admin password secret
+    // Each macOS workstation reads its own admin password secret
+    // (/<ProductName>/Workstation/<instanceId>/AdminPassword), whose resource
+    // policy allows only that instance (lambda/shared/workstation-secrets.js).
     macOSWorkstationRole.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
-      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/StandaloneAdminPassword*`],
+      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword-*`],
     }));
+
+    // AmazonSSMManagedInstanceCore (below) allows ssm:GetParameter(s) on
+    // every parameter; the broker's API client credentials stay with the
+    // Lambdas that call the broker API.
+    macOSWorkstationRole.addToPolicy(brokerClientCredentialsDeny(props.pascalCaseName, this.account));
 
     // Allow DCV Server to access license bucket in S3
     macOSWorkstationRole.addToPolicy(new iam.PolicyStatement({
@@ -183,15 +192,18 @@ export class MacOSWorkstationCreationStack extends cdk.Stack {
     const runSSMCommandFunction = new lambda.Function(this, 'RunMacOSSSMCommandFunction', {
       functionName: `${props.acronym.toLowerCase()}-ssm-command-run-macos`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
+      ...lambdaCodeWithShared('ssm-command-run-macos'),
       reservedConcurrentExecutions: 20,
       environmentEncryption: props.dataEncryptionKey,
       environment: {
         PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
       },
-      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/ssm-command-run-macos')),
       timeout: cdk.Duration.minutes(1),
     });
+    for (const statement of adminPasswordSecretWriteStatements(props.pascalCaseName, this.region, this.account)) {
+      runSSMCommandFunction.addToRolePolicy(statement);
+    }
 
     // Lambda: Check SSM command status
     const checkSSMCommandFunction = new lambda.Function(this, 'CheckMacOSSSMCommandFunction', {

@@ -631,11 +631,16 @@ describe('secret cleanup', () => {
     });
   });
 
-  test('removeInstance deletes the secret, and a missing secret is not an error', async () => {
+  test('removeInstance deletes the SMB mount and admin password secrets, and a missing secret is not an error', async () => {
     mockState.secretExists = true;
     await expect(handler({ action: 'removeInstance', instanceId: INSTANCE_ID })).resolves.toEqual({ success: true, instanceId: INSTANCE_ID });
     await expect(handler({ action: 'removeInstance', instanceId: INSTANCE_ID })).resolves.toEqual({ success: true, instanceId: INSTANCE_ID });
-    expect(calls('DeleteSecret')).toHaveLength(2);
+    const deleted = calls('DeleteSecret').map((c) => c.input);
+    const forBoth = [
+      { SecretId: `/MediaResourceManager/Workstation/${INSTANCE_ID}/SmbMount`, ForceDeleteWithoutRecovery: true },
+      { SecretId: `/MediaResourceManager/Workstation/${INSTANCE_ID}/AdminPassword`, ForceDeleteWithoutRecovery: true },
+    ];
+    expect(deleted).toEqual([...forBoth, ...forBoth]);
   });
 
   test.each(['../../Identity/x', 'i-123', '', 'i-0123456789abcdef0/../x'])(

@@ -444,9 +444,13 @@ describe('workstation instance role and SMB mount secrets', () => {
       .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
   }, 120000);
 
-  test('can read only the per-workstation SMB mount secrets path, with GetSecretValue only', () => {
+  test('can read only the per-workstation SMB mount and admin password secrets paths, with GetSecretValue only', () => {
     const smb = statements.filter(s => JSON.stringify(s.Resource).includes('SmbMount'));
-    expect(smb).toEqual([{ Effect: 'Allow', Action: 'secretsmanager:GetSecretValue', Resource: smbMountResource }]);
+    expect(smb).toEqual([{
+      Effect: 'Allow',
+      Action: 'secretsmanager:GetSecretValue',
+      Resource: [smbMountResource, smbMountResource.replace('SmbMount-*', 'AdminPassword-*')],
+    }]);
   });
 
   test('has no read on the AD service-account or storage secrets', () => {

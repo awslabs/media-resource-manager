@@ -799,6 +799,16 @@ export class ApiStack extends cdk.Stack {
       ],
     }));
     fsxSmbMountManagerFunction.addEnvironment('ACRONYM', props.acronym);
+    // On workstation delete (removeInstance) it also deletes the workstation's
+    // admin password secret (/<ProductName>/Workstation/<instanceId>/AdminPassword).
+    fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['secretsmanager:DeleteSecret'],
+      resources: [
+        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword-*`,
+        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword`,
+      ],
+    }));
 
     // Grant FSx permissions for describing SVMs (needed for FSxN mount)
     fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({

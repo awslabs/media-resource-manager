@@ -11,6 +11,8 @@ import * as kms from 'aws-cdk-lib/aws-kms';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { adminPasswordSecretWriteStatements } from './dcv-infrastructure-stack';
+import { lambdaCodeWithShared } from './lambda-code';
 
 export interface WorkstationStartStackProps extends cdk.StackProps {
   productName: string;
@@ -136,14 +138,17 @@ export class WorkstationStartStack extends cdk.Stack {
     const configureWindowsAutologinFunction = new lambda.Function(this, 'ConfigureWindowsAutologinFunction', {
       functionName: `${props.acronym.toLowerCase()}-autologin-configure-windows-start`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
+      ...lambdaCodeWithShared('autologin-configure'),
       reservedConcurrentExecutions: 20,
-      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/autologin-configure')),
       environment: {
         PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
       },
       timeout: cdk.Duration.seconds(30),
     });
+    for (const statement of adminPasswordSecretWriteStatements(props.pascalCaseName, this.region, this.account)) {
+      configureWindowsAutologinFunction.addToRolePolicy(statement);
+    }
 
     configureWindowsAutologinFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,

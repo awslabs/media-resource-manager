@@ -126,6 +126,36 @@ describe('WindowsWorkstationCreationStack post-reboot console session check', ()
   });
 });
 
+describe('Windows auto-login configure function', () => {
+  it('is packaged with lambda/shared and may write only per-workstation admin password secrets', () => {
+    const template = synth();
+    const fns = template.findResources('AWS::Lambda::Function', {
+      Properties: { FunctionName: 'mrm-autologin-configure-windows' },
+    });
+    const [fnId] = Object.keys(fns);
+    expect(fnId).toBeDefined();
+    expect(fns[fnId].Properties.Handler).toBe('autologin-configure/index.handler');
+    expect(fns[fnId].Properties.Environment.Variables).toEqual(expect.objectContaining({ PASCAL_CASE_NAME: 'MediaResourceManager', ACRONYM: 'MRM' }));
+
+    const roleId = fns[fnId].Properties.Role['Fn::GetAtt'][0];
+    const statements = Object.values(template.findResources('AWS::IAM::Policy'))
+      .filter((p: any) => p.Properties.Roles.some((r: any) => r.Ref === roleId))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+    const secretStatements = statements.filter((st: any) => [st.Action].flat().some((a: string) => a.startsWith('secretsmanager:')));
+    expect(secretStatements).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        Action: ['secretsmanager:CreateSecret', 'secretsmanager:PutResourcePolicy', 'secretsmanager:PutSecretValue'],
+        Resource: [
+          'arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Workstation/*/AdminPassword-*', // pragma: allowlist secret
+          'arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Workstation/*/AdminPassword', // pragma: allowlist secret
+        ],
+      }),
+      expect.objectContaining({ Action: 'secretsmanager:GetRandomPassword', Resource: '*' }),
+    ]));
+    expect(JSON.stringify(secretStatements)).not.toMatch(/GetSecretValue|StandaloneAdminPassword/);
+  });
+});
+
 describe('console-session-ready Lambda', () => {
   it('passes its Python unit tests', () => {
     const result = spawnSync('python3', ['-m', 'unittest', path.join(__dirname, 'python', 'test_console_session_ready.py')], {

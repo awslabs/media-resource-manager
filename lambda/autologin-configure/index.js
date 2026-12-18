@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const { SSMClient, SendCommandCommand } = require('@aws-sdk/client-ssm');
+const { putAdminPasswordSecret } = require('../shared/workstation-secrets');
 
 // Helper to create SSM client for specific region
 function getSSMClient(region) {
@@ -24,11 +25,15 @@ exports.handler = async (event) => {
   const documentName = `${pascalCaseName}-Windows-AutoLoginConfigure`;
   
   try {
+    // The workstation's own Administrator password, in its own secret in
+    // the primary Region. The document reads it on the instance.
+    const adminPasswordSecretArn = await putAdminPasswordSecret(instanceId);
+
     const commandResult = await ssm.send(new SendCommandCommand({
       DocumentName: documentName,
       InstanceIds: [instanceId],
       Parameters: {
-        PascalCaseName: [pascalCaseName],
+        AdminPasswordSecretArn: [adminPasswordSecretArn],
         PrimaryRegion: [primaryRegion]
       },
       TimeoutSeconds: 600, // 10 minutes for PowerShell module loading

@@ -55,6 +55,53 @@ const connectionGatewayInstallScript = fs.readFileSync(path.join(__dirname, '../
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const gatewayBrowserPath = require('../lambda/generate-regional-hub-template/gateway-browser-path');
 
+/**
+ * Deny for workstation roles: the DCV Session Manager API client parameters
+ * (/<ProductName>/DCV/SessionManager/ClientId, ClientPassword, ...), which the
+ * session-manager install script writes in the primary Region and in each
+ * regional hub. Same statement in the regional hub template's WorkstationRole.
+ */
+export function brokerClientCredentialsDeny(pascalCaseName: string, account: string): iam.PolicyStatement {
+  return new iam.PolicyStatement({
+    sid: 'DenyBrokerClientCredentials',
+    effect: iam.Effect.DENY,
+    actions: ['ssm:GetParameter*'],
+    resources: [`arn:aws:ssm:*:${account}:parameter/${pascalCaseName}/DCV/SessionManager/Client*`],
+  });
+}
+
+/**
+ * Statements for a function that gives a standalone workstation its own admin
+ * password (putAdminPasswordSecret in lambda/shared/workstation-secrets.js):
+ * write /<ProductName>/Workstation/<instanceId>/AdminPassword in the primary
+ * Region and set its resource policy, which needs the workstation role ARN.
+ * The function never reads the secret. Names get a random suffix, so the ARN
+ * pattern ends in AdminPassword-*; CreateSecret is authorized on the name
+ * without the suffix.
+ */
+export function adminPasswordSecretWriteStatements(pascalCaseName: string, region: string, account: string): iam.PolicyStatement[] {
+  return [
+    new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['secretsmanager:CreateSecret', 'secretsmanager:PutResourcePolicy', 'secretsmanager:PutSecretValue'],
+      resources: [
+        `arn:aws:secretsmanager:${region}:${account}:secret:/${pascalCaseName}/Workstation/*/AdminPassword-*`,
+        `arn:aws:secretsmanager:${region}:${account}:secret:/${pascalCaseName}/Workstation/*/AdminPassword`,
+      ],
+    }),
+    new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['secretsmanager:GetRandomPassword'],
+      resources: ['*'],
+    }),
+    new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['ssm:GetParameter'],
+      resources: [`arn:aws:ssm:${region}:${account}:parameter/${pascalCaseName}/DCV/InstanceRoleArn`],
+    }),
+  ];
+}
+
 export class DcvInfrastructureStack extends cdk.Stack {
   public readonly vpc: ec2.IVpc;
   public readonly sessionManagerInstance: autoscaling.AutoScalingGroup;
@@ -439,12 +486,8 @@ export class DcvInfrastructureStack extends cdk.Stack {
       'allow DCV/QUIC traffic from NLB within VPC (TLS mode)'
     );
 
-    // Allow SMB traffic for FSx file systems
-    workstationSg.addIngressRule(
-      ec2.Peer.ipv4(vpcCidr),
-      ec2.Port.tcp(445),
-      'allow SMB access to FSx file systems'
-    );
+    // No SMB (445) ingress: workstations are SMB clients of FSx and open
+    // those connections outbound. Workstations don't serve SMB to each other.
 
     // Note: allowAllOutbound: true handles all egress traffic automatically
 
@@ -917,16 +960,14 @@ ${connectionGatewayInstallScript}`;
         iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMDirectoryServiceAccess'),
       ],
       inlinePolicies: {
+        // Workstation setup reads no product parameter: the setup functions
+        // pass what it needs as document parameters. The broker's API
+        // client credentials are for the Lambdas that call the broker API;
+        // the Deny keeps them from workstations, as AmazonSSMManagedInstanceCore
+        // allows ssm:GetParameter(s) on every parameter.
         SSMParameterAccess: new iam.PolicyDocument({
           statements: [
-            new iam.PolicyStatement({
-              effect: iam.Effect.ALLOW,
-              actions: ['ssm:GetParameter', 'ssm:GetParameters'],
-              resources: [
-                `arn:aws:ssm:${this.region}:${this.account}:parameter/${props.pascalCaseName}/DCV/*`,
-                `arn:aws:ssm:${this.region}:${this.account}:parameter/${props.pascalCaseName}/Workstation/*`,
-              ],
-            }),
+            brokerClientCredentialsDeny(props.pascalCaseName, this.account),
           ],
         }),
         DirectoryServiceAccess: new iam.PolicyDocument({
@@ -1012,7 +1053,12 @@ ${connectionGatewayInstallScript}`;
       requireImdsv2: true,
     });
 
-    // Create a secret for standalone workstation admin password
+    // Product-wide standalone admin password secret of earlier releases. No
+    // workstation role reads it: each standalone workstation gets its own
+    // password in /<ProductName>/Workstation/<instanceId>/AdminPassword
+    // (lambda/shared/workstation-secrets.js). Kept with its parameter for one
+    // release so a rollback still finds them.
+    // shortcut: remove the secret and the parameter in the next release.
     this.standaloneAdminPasswordSecret = new secretsmanager.Secret(this, 'StandaloneAdminPassword', {
       secretName: `/${props.pascalCaseName}/Workstation/StandaloneAdminPassword`,
       description: 'Administrator password for standalone (non-domain-joined) workstations',
@@ -1025,20 +1071,20 @@ ${connectionGatewayInstallScript}`;
       },
     });
 
-    // Grant the workstation instance role permission to read the secret
-    this.standaloneAdminPasswordSecret.grantRead(workstationInstanceRole);
-
-    // Standalone Windows workstations read their own SMB mount credentials at
-    // logon. The FSx SMB mount manager writes one secret per workstation,
-    // /<ProductName>/Workstation/<instanceId>/SmbMount, and gives each a
-    // resource policy that denies GetSecretValue to every caller except a
-    // workstation role session for that instance ID. Regional hub workstation
-    // roles already read /<ProductName>/Workstation/* in this Region.
+    // Workstations read their own per-workstation secrets: the SMB mount
+    // credentials at logon (/<ProductName>/Workstation/<instanceId>/SmbMount,
+    // written by the FSx SMB mount manager) and, on standalone workstations,
+    // the local admin password during setup (.../<instanceId>/AdminPassword,
+    // written by the setup functions). Each secret has a resource policy that
+    // denies GetSecretValue to every caller except a workstation role session
+    // for that instance ID. The regional hub workstation role has the same
+    // grant on these secrets in this Region.
     workstationInstanceRole.addToPolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
       resources: [
         `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/SmbMount-*`,
+        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/AdminPassword-*`,
       ],
     }));
 

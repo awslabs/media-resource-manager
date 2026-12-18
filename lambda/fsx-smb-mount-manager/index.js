@@ -16,6 +16,12 @@ const {
 const { FSxClient, DescribeStorageVirtualMachinesCommand } = require('@aws-sdk/client-fsx');
 const { requireAdmin } = require('../shared/authz');
 const { redactForLog } = require('../shared/log-redact');
+const {
+    assertInstanceId,
+    workstationRoleArnPatterns,
+    instanceOnlySecretPolicy,
+    deleteAdminPasswordSecret,
+} = require('../shared/workstation-secrets');
 
 // DynamoDB client for primary region (workstation table is in primary region)
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
@@ -74,12 +80,6 @@ const ACRONYM = process.env.ACRONYM || '';
 
 const INSTANCE_ID_PATTERN = /^i-[0-9a-f]{8,17}$/;
 
-function assertInstanceId(instanceId) {
-    if (typeof instanceId !== 'string' || !INSTANCE_ID_PATTERN.test(instanceId)) {
-        throw new Error('Invalid instanceId');
-    }
-}
-
 // ==================== Per-workstation SMB mount secret ====================
 // Standalone Windows workstations (and any workstation with FSx for ONTAP
 // SMB storage) read the credentials their mounts need from their own secret
@@ -118,52 +118,6 @@ function secretsManagerEndpoint(secretArn) {
     return { region, host: suffix && REGION_PATTERN.test(arnRegion || '') ? `secretsmanager.${arnRegion}.${suffix}` : null };
 }
 
-/** IAM role ARN patterns of the primary and regional hub workstation roles. */
-async function workstationRoleArnPatterns() {
-    const param = await ssmPrimary.send(new GetParameterCommand({
-        Name: `/${PASCAL_CASE_NAME}/DCV/InstanceRoleArn`
-    }));
-    const primaryRoleArn = param.Parameter.Value;
-    const account = primaryRoleArn.split(':')[4];
-    const patterns = [
-        primaryRoleArn,
-        `arn:aws:iam::${account}:role/${PASCAL_CASE_NAME}-Regional-Workstation-Role`,
-        `arn:aws:iam::${account}:role/${PASCAL_CASE_NAME}-Regional-Workstation-Role-*`,
-    ];
-    if (ACRONYM) patterns.push(`arn:aws:iam::${account}:role/${ACRONYM}-Regional-Workstation-Role-*`);
-    return patterns;
-}
-
-/**
- * Resource policy for a workstation's SMB mount secret: GetSecretValue is
- * denied to every caller except a workstation role session for this
- * instance. An EC2 instance role session's aws:userid is
- * "<role-id>:<instance-id>".
- */
-function mountSecretPolicy(instanceId, roleArnPatterns) {
-    return {
-        Version: '2012-10-17',
-        Statement: [
-            {
-                Sid: 'ReadOnlyFromThisWorkstation',
-                Effect: 'Deny',
-                Principal: '*',
-                Action: 'secretsmanager:GetSecretValue',
-                Resource: '*',
-                Condition: { StringNotLike: { 'aws:userid': `*:${instanceId}` } },
-            },
-            {
-                Sid: 'ReadOnlyWithAWorkstationRole',
-                Effect: 'Deny',
-                Principal: '*',
-                Action: 'secretsmanager:GetSecretValue',
-                Resource: '*',
-                Condition: { ArnNotLike: { 'aws:PrincipalArn': roleArnPatterns } },
-            },
-        ],
-    };
-}
-
 /**
  * Create or update the workstation's SMB mount secret and return its ARN.
  * A new secret starts with an empty value; the credentials are written only
@@ -176,7 +130,8 @@ function mountSecretPolicy(instanceId, roleArnPatterns) {
  */
 async function putMountSecret(instanceId, mounts) {
     assertInstanceId(instanceId);
-    const policy = JSON.stringify(mountSecretPolicy(instanceId, await workstationRoleArnPatterns()));
+    const roleArnPatterns = await workstationRoleArnPatterns(ssmPrimary, PASCAL_CASE_NAME, ACRONYM);
+    const policy = JSON.stringify(instanceOnlySecretPolicy(instanceId, roleArnPatterns));
     let secretId = mountSecretName(instanceId);
     for (let attempt = 0; ; attempt++) {
         try {
@@ -258,8 +213,10 @@ exports.handler = async (event) => {
                 assertInstanceId(instanceId);
                 return await updateInstanceMountScript(instanceId);
             case 'removeInstance':
-                // Workstation deleted: remove its SMB mount secret.
+                // Workstation deleted: remove its SMB mount secret and its
+                // admin password secret (lambda/shared/workstation-secrets.js).
                 await deleteMountSecret(instanceId);
+                await deleteAdminPasswordSecret(instanceId);
                 return { success: true, instanceId };
             case 'updateStorage':
                 return await updateStorageMountScripts(storageId);

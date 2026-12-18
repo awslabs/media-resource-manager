@@ -726,8 +726,9 @@ function generateCloudFormationTemplate(config) {
           SecurityGroupIngress: [
             { IpProtocol: 'tcp', FromPort: 8443, ToPort: 8443, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV TCP from VPC' },
             { IpProtocol: 'udp', FromPort: 8443, ToPort: 8443, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV UDP from VPC' },
-            { IpProtocol: 'udp', FromPort: 8444, ToPort: 8444, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV QUIC from VPC' },
-            { IpProtocol: 'tcp', FromPort: 445, ToPort: 445, CidrIp: { Ref: 'VpcCidr' }, Description: 'SMB for FSx' }
+            { IpProtocol: 'udp', FromPort: 8444, ToPort: 8444, CidrIp: { Ref: 'VpcCidr' }, Description: 'DCV QUIC from VPC' }
+            // No SMB (445) ingress: workstations are SMB clients of FSx and
+            // open those connections outbound.
           ],
           Tags: [{ Key: 'Name', Value: { 'Fn::Sub': '${ProductName}-Regional-Workstation-SG' } }]
         }
@@ -948,17 +949,18 @@ function generateCloudFormationTemplate(config) {
               PolicyDocument: {
                 Version: '2012-10-17',
                 Statement: [
+                  // Workstation setup reads no product parameter: the
+                  // setup functions pass what it needs as document parameters.
                   {
-                    // Access regional SSM parameters
-                    Effect: 'Allow',
-                    Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                    Resource: { 'Fn::Sub': 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProductName}/*' }
-                  },
-                  {
-                    // Access primary region SSM parameters (for auto-login secret ARN lookup)
-                    Effect: 'Allow',
-                    Action: ['ssm:GetParameter', 'ssm:GetParameters'],
-                    Resource: { 'Fn::Sub': `arn:aws:ssm:${primaryRegion}:\${AWS::AccountId}:parameter/\${ProductName}/*` }
+                    // The broker's API client credentials, in this Region and
+                    // the primary Region, are for the Lambdas that call the
+                    // broker API. AmazonSSMManagedInstanceCore allows
+                    // ssm:GetParameter(s) on every parameter. Same statement
+                    // as brokerClientCredentialsDeny in lib/dcv-infrastructure-stack.ts.
+                    Sid: 'DenyBrokerClientCredentials',
+                    Effect: 'Deny',
+                    Action: ['ssm:GetParameter*'],
+                    Resource: { 'Fn::Sub': 'arn:aws:ssm:*:${AWS::AccountId}:parameter/${ProductName}/DCV/SessionManager/Client*' }
                   }
                 ]
               }
@@ -975,14 +977,20 @@ function generateCloudFormationTemplate(config) {
               }
             },
             {
-              // Access to admin password secret in primary region for auto-login configuration
+              // Each workstation's own secrets in the primary Region: the SMB
+              // mount credentials (.../<instanceId>/SmbMount) and the admin
+              // password of a standalone workstation (.../<instanceId>/AdminPassword).
+              // Their resource policies allow only that instance.
               PolicyName: 'SecretsManagerAccess',
               PolicyDocument: {
                 Version: '2012-10-17',
                 Statement: [{
                   Effect: 'Allow',
                   Action: ['secretsmanager:GetSecretValue'],
-                  Resource: { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*` }
+                  Resource: [
+                    { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*/SmbMount-*` },
+                    { 'Fn::Sub': `arn:aws:secretsmanager:${primaryRegion}:\${AWS::AccountId}:secret:/\${ProductName}/Workstation/*/AdminPassword-*` }
+                  ]
                 }]
               }
             }

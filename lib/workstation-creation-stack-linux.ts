@@ -14,6 +14,8 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { regionalWorkstationPassRoleStatement } from './regional-workstation-role';
 import { invokeRegionalSessionManagerStatement, regionalSessionManagerFunctionName } from './regional-session-manager';
+import { adminPasswordSecretWriteStatements } from './dcv-infrastructure-stack';
+import { lambdaCodeWithShared } from './lambda-code';
 
 interface LinuxWorkstationCreationStackProps extends cdk.StackProps {
   productName: string;
@@ -139,16 +141,19 @@ export class LinuxWorkstationCreationStack extends cdk.Stack {
     const runSSMCommandFunction = new lambda.Function(this, 'RunLinuxSSMCommandFunction', {
       functionName: `${props.acronym.toLowerCase()}-ssm-command-run-linux`,
       runtime: lambda.Runtime.NODEJS_22_X,
-      handler: 'index.handler',
+      ...lambdaCodeWithShared('ssm-command-run-linux'),
       reservedConcurrentExecutions: 20,
       environmentEncryption: props.dataEncryptionKey,
       environment: {
         PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
         REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
       },
-      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/ssm-command-run-linux')),
       timeout: cdk.Duration.minutes(1),
     });
+    for (const statement of adminPasswordSecretWriteStatements(props.pascalCaseName, this.region, this.account)) {
+      runSSMCommandFunction.addToRolePolicy(statement);
+    }
 
     // Lambda: Check SSM command status
     const checkSSMCommandFunction = new lambda.Function(this, 'CheckLinuxSSMCommandFunction', {
