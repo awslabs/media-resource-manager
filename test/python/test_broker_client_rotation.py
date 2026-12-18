@@ -37,7 +37,7 @@ OLD_B = '22222222-bbbb-4bbb-8bbb-222222222222'
 OLD_INACTIVE = '33333333-cccc-4ccc-8ccc-333333333333'
 NEW_ID = '44444444-dddd-4ddd-8ddd-444444444444'
 NEW_NAME = 'client-ip-10-0-0-1.ec2.internal-1797500000-rotated'
-SECRET = 'NewPasswordValue1234567890'
+NEW_CLIENT_VALUE = 'NewClientValue1234567890'
 
 CLIENTS_OUTPUT = 'Api clients\n' + json.dumps([
     {'name': 'client-a', 'id': OLD_A, 'active': True},
@@ -90,7 +90,7 @@ class FakeSsm:
         if 'register-api-client' in script and self.store_on_register:
             # What the broker script does when it succeeds.
             self.params[f'{PREFIX}/ClientId'] = NEW_ID
-            self.params[f'{PREFIX}/ClientPassword'] = SECRET
+            self.params[f'{PREFIX}/ClientPassword'] = NEW_CLIENT_VALUE
         return {'Command': {'CommandId': f'cmd-{len(self.sent)}'}}
 
     def get_command_invocation(self, CommandId, InstanceId):
@@ -147,18 +147,18 @@ class RotateTest(unittest.TestCase):
         self.assertEqual(result['clientName'], NEW_NAME)
         self.assertEqual(result['unregistered'], [OLD_A, OLD_B])
         # The token check used the stored client through the broker endpoint.
-        self.assertEqual(tokens, [('nlb.example.internal', NEW_ID, SECRET)])
+        self.assertEqual(tokens, [('nlb.example.internal', NEW_ID, NEW_CLIENT_VALUE)])
         scripts = unregister_scripts(ssm)
         self.assertEqual(len(scripts), 1)
         self.assertIn(OLD_A, scripts[0])
         self.assertIn(OLD_B, scripts[0])
         self.assertNotIn(OLD_INACTIVE, scripts[0])
         self.assertNotIn(NEW_ID, scripts[0].split('MRM_CLIENTS_BEGIN')[0])
-        self.assertNotIn(SECRET, json.dumps(result))
+        self.assertNotIn(NEW_CLIENT_VALUE, json.dumps(result))
         for call in ssm.sent:
             self.assertEqual(call['DocumentName'], 'AWS-RunShellScript')
             self.assertEqual(call['InstanceIds'], ['i-0broker'])
-            self.assertNotIn(SECRET, json.dumps(call))
+            self.assertNotIn(NEW_CLIENT_VALUE, json.dumps(call))
 
     def test_failed_token_check_keeps_the_old_clients(self):
         ssm = FakeSsm([('Success', register_output(f'MRM_RESULT=STORED {NEW_ID} {NEW_NAME}'))])
@@ -275,7 +275,7 @@ class ScriptTest(unittest.TestCase):
                 '#!/bin/bash\necho "broker $*" >> "$LOG"\n'
                 'case "$1" in\n'
                 f'  describe-api-clients) printf \'%s\\n\' \'{CLIENTS_OUTPUT.replace(chr(10), " ")}\';;\n'
-                f'  register-api-client) echo "client-id: {NEW_ID}"; echo "client-password: {SECRET}";;\n'
+                f'  register-api-client) echo "client-id: {NEW_ID}"; echo "client-password: {NEW_CLIENT_VALUE}";;\n'
                 '  unregister-api-client) echo "unregistered.";;\n'
                 'esac\n'),
             'systemctl': '#!/bin/bash\nexit 0\n',
@@ -299,15 +299,15 @@ class ScriptTest(unittest.TestCase):
     def test_register_script_on_a_fake_broker_prints_only_the_id_and_name(self):
         result, calls, curl_cfg = self.run_on_fake_broker()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(SECRET, result.stdout)
-        self.assertNotIn(SECRET, result.stderr)
+        self.assertNotIn(NEW_CLIENT_VALUE, result.stdout)
+        self.assertNotIn(NEW_CLIENT_VALUE, result.stderr)
         code, details = mod.parse_register_result(result.stdout)
         self.assertEqual(code, 'STORED')
         self.assertEqual(details[0], NEW_ID)
         self.assertEqual(len(mod.parse_clients(mod._between(result.stdout, 'MRM_CLIENTS_BEGIN', 'MRM_CLIENTS_END'))), 3)
         # The token check got the credentials on stdin.
-        self.assertIn(f'{NEW_ID}:{SECRET}', curl_cfg)
-        self.assertIn(f'--name {PREFIX}/ClientPassword --value {SECRET} --type SecureString', calls)
+        self.assertIn(f'{NEW_ID}:{NEW_CLIENT_VALUE}', curl_cfg)
+        self.assertIn(f'--name {PREFIX}/ClientPassword --value {NEW_CLIENT_VALUE} --type SecureString', calls)
         self.assertIn(f'--name {PREFIX}/ClientId --value {NEW_ID}', calls)
         self.assertNotIn('unregister-api-client', calls)
 
@@ -317,7 +317,7 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(mod.parse_register_result(result.stdout)[0], 'LOCAL_TOKEN_FAILED')
         self.assertIn(f'broker unregister-api-client --client-id {NEW_ID}', calls)
         self.assertNotIn('put-parameter', calls)
-        self.assertNotIn(SECRET, result.stdout)
+        self.assertNotIn(NEW_CLIENT_VALUE, result.stdout)
 
 
 class EntryPointTest(unittest.TestCase):
