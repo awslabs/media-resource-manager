@@ -521,8 +521,9 @@ async function resyncMountSecrets() {
             const notRunning = /is not running/.test(error.message || '');
             results.push({ instanceId: ws.instanceId, status: notRunning ? 'secret-only' : 'failed', error: notRunning ? undefined : error.name });
             if (notRunning) {
-                // The script is sent when the workstation next reaches running
-                // (ec2-state-handler invokes refreshPending).
+                // The script is sent when the workstation next starts:
+                // ec2-state-handler invokes refreshPending at running, and
+                // start-instance does for a regional hub workstation.
                 await setScriptPending(ws.instanceId);
             } else {
                 console.error(`Re-sync failed for ${ws.instanceId}:`, error.name, error.message);

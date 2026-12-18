@@ -42,6 +42,8 @@ export class WorkstationStartStack extends cdk.Stack {
       description: "Step Functions workflow for workstation startup and initialization processes"
     });
 
+    const smbMountManagerFunctionName = `${props.acronym.toLowerCase()}-fsx-mount-manager`;
+
     // Lambda function to start instance and update DCV status
     const startInstanceFunction = new lambda.Function(this, 'StartInstanceFunction', {
       functionName: `${props.acronym.toLowerCase()}-start-instance`,
@@ -54,6 +56,9 @@ export class WorkstationStartStack extends cdk.Stack {
         // Join Domain default the console uses when it creates a Windows
         // workstation; used for records that predate the joinDomain field.
         DEFAULT_WINDOWS_JOIN_DOMAIN: props.useCognitoAuth === false ? 'true' : 'false',
+        // Defined in ApiStack; sends a regional hub workstation its pending
+        // logon script at start (ec2-state-handler does it in this Region).
+        SMB_MOUNT_MANAGER_FUNCTION: smbMountManagerFunctionName,
       },
       timeout: cdk.Duration.minutes(2),
     });
@@ -63,6 +68,12 @@ export class WorkstationStartStack extends cdk.Stack {
       effect: iam.Effect.ALLOW,
       actions: ['ec2:StartInstances', 'ec2:DescribeInstances'],
       resources: ['*'],
+    }));
+
+    startInstanceFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${smbMountManagerFunctionName}`],
     }));
 
     startInstanceFunction.addToRolePolicy(new iam.PolicyStatement({
