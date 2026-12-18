@@ -975,6 +975,38 @@ ${connectionGatewayInstallScript}`;
             }),
           ],
         }),
+        // Workstations have no use for the product's own buckets. The names
+        // match the bucket definitions in frontend-stack.ts, imagebuilder-construct.ts,
+        // this stack's NLB logs bucket, storage-stack.ts (media logs),
+        // observability-stack.ts, regional-hub-stack.ts, the regional hub
+        // template (generate-regional-hub-template) and the CDK bootstrap
+        // assets bucket. The media bucket is left out: it can be attached to
+        // workstations as Mountpoint for S3 storage.
+        ProductBucketsDeny: new iam.PolicyDocument({
+          statements: [
+            new iam.PolicyStatement({
+              effect: iam.Effect.DENY,
+              actions: ['s3:*'],
+              resources: [
+                'frontend',
+                'logs',
+                'image-builder-uploads',
+                'image-builder-logs',
+                'nlb-logs',
+                'regional-nlb-logs',
+                'media-logs',
+                'bedrock-logs',
+                'regional-hub-templates',
+              ].flatMap((kind) => {
+                const bucket = `arn:aws:s3:::${props.acronym.toLowerCase()}-${kind}-${this.account}-*`;
+                return [bucket, `${bucket}/*`];
+              }).concat([
+                `arn:aws:s3:::cdk-*-assets-${this.account}-*`,
+                `arn:aws:s3:::cdk-*-assets-${this.account}-*/*`,
+              ]),
+            }),
+          ],
+        }),
       },
     });
 
