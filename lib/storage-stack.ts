@@ -435,6 +435,8 @@ export class StorageStack extends cdk.Stack {
       environmentEncryption: props.dataEncryptionKey,
       environment: {
         STORAGE_TABLE_NAME: props.storageTable.tableName,
+        // Read to check that a non-admin caller's workstation has the storage attached.
+        WORKSTATION_TABLE_NAME: props.workstationTable.tableName,
       },
     });
 
@@ -1423,6 +1425,7 @@ export class StorageStack extends cdk.Stack {
     // Grant DynamoDB permissions to functions
     props.storageTable.grantReadData(this.functions.listStorage);
     props.storageTable.grantReadData(this.functions.getStorage);
+    props.workstationTable.grantReadData(this.functions.getStorage);
     props.storageTable.grantWriteData(this.functions.createStorage);
     props.storageTable.grantReadWriteData(this.functions.updateStorage);
     props.storageTable.grantReadWriteData(this.functions.deleteStorage);
