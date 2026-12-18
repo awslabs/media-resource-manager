@@ -123,8 +123,10 @@ function cfnServicesDocument(n: RegionalHubIamNames): iam.PolicyDocument {
       ]),
       // Logs resource policies are per account and region, not per resource.
       allow('LogsResourcePolicy', ['logs:DeleteResourcePolicy', 'logs:PutResourcePolicy'], ['*']),
-      // Lambda reads the hub function code with the caller's credentials.
-      allow('LambdaCode', ['s3:GetObject', 's3:GetObjectVersion'], [`arn:aws:s3:::${ac}-lambda-assets-${account}-*/*`]),
+      // Lambda reads the hub function code with the caller's credentials,
+      // only from a bucket this account owns (bucket names are global).
+      allow('LambdaCode', ['s3:GetObject', 's3:GetObjectVersion'], [`arn:aws:s3:::${ac}-lambda-assets-${account}-*/*`],
+        { StringEquals: { 'aws:ResourceAccount': account } }),
       allow('Ssm', [
         'ssm:AddTagsToResource', 'ssm:CreateDocument', 'ssm:DeleteDocument', 'ssm:DeleteParameter', 'ssm:DescribeDocument',
         'ssm:GetDocument', 'ssm:GetParameter', 'ssm:GetParameters', 'ssm:ListTagsForResource', 'ssm:PutParameter',

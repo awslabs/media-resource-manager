@@ -145,10 +145,21 @@ export class RegionalHubStack extends cdk.Stack {
 
     // Grant permissions to create and write to regional Lambda asset buckets
     // These buckets are created dynamically in target regions
+    const lambdaAssetBuckets = [
+      `arn:aws:s3:::${props.acronym.toLowerCase()}-lambda-assets-${this.account}-*`,
+      `arn:aws:s3:::${props.acronym.toLowerCase()}-lambda-assets-${this.account}-*/*`
+    ];
+    // CreateBucket only ever makes a bucket in this account.
+    this.generateTemplateFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['s3:CreateBucket'],
+      resources: [lambdaAssetBuckets[0]]
+    }));
+    // Bucket names are global: every other call is limited to buckets this
+    // account owns.
     this.generateTemplateFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: [
-        's3:CreateBucket',
         's3:PutEncryptionConfiguration',
         's3:PutBucketPublicAccessBlock',
         's3:PutObject',
@@ -156,10 +167,8 @@ export class RegionalHubStack extends cdk.Stack {
         's3:HeadBucket',
         's3:ListBucket'
       ],
-      resources: [
-        `arn:aws:s3:::${props.acronym.toLowerCase()}-lambda-assets-${this.account}-*`,
-        `arn:aws:s3:::${props.acronym.toLowerCase()}-lambda-assets-${this.account}-*/*`
-      ]
+      resources: lambdaAssetBuckets,
+      conditions: { StringEquals: { 'aws:ResourceAccount': this.account } }
     }));
 
     // Grant SSM permissions to read primary region config

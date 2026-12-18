@@ -326,7 +326,9 @@ function cfnCalls(template: any, v: typeof VARIANTS[number]): Record<string, (id
           'lambda:TagResource', 'lambda:UntagResource', 'lambda:ListTags']),
         ['lambda:GetAccountSettings', '*'],
         ['iam:PassRole', resolve(r.Properties.Role), { 'iam:PassedToService': 'lambda.amazonaws.com' }],
-        ...(code.S3Bucket ? on(`arn:aws:s3:::${code.S3Bucket}/${code.S3Key}`, ['s3:GetObject', 's3:GetObjectVersion']) : []),
+        // The regional code bucket is owned by this account.
+        ...(code.S3Bucket ? on(`arn:aws:s3:::${code.S3Bucket}/${code.S3Key}`, ['s3:GetObject', 's3:GetObjectVersion'],
+          { 'aws:ResourceAccount': ACCOUNT }) : []),
       ];
     },
     'AWS::Lambda::Permission': (_, r) => {
@@ -597,6 +599,14 @@ describe.each(VARIANTS)('regional hub IAM ($productName, $region)', (v) => {
       { 'aws:RequestedRegion': PRIMARY })).toBe(false);
   });
 
+  it('reads hub Lambda code only from a bucket this account owns', () => {
+    const code = `arn:aws:s3:::${v.acronym.toLowerCase()}-lambda-assets-${ACCOUNT}-${v.region}/lambda/x/0.zip`;
+    const hub = { 'aws:RequestedRegion': v.region };
+    expect(allowed(cfn, 's3:GetObject', code, { ...hub, 'aws:ResourceAccount': ACCOUNT })).toBe(true);
+    expect(allowed(cfn, 's3:GetObject', code, { ...hub, 'aws:ResourceAccount': '111122223333' })).toBe(false);
+    expect(allowed(cfn, 's3:GetObjectVersion', code, { ...hub, 'aws:ResourceAccount': '111122223333' })).toBe(false);
+  });
+
   it('lets hub roles run commands only with AWS-RunShellScript on the hub broker', () => {
     const hub = { 'aws:RequestedRegion': v.region };
     const instance = `arn:aws:ec2:${v.region}:${ACCOUNT}:instance/i-0123456789abcdef0`;
@@ -659,6 +669,37 @@ describe.each(VARIANTS)('regional hub IAM ($productName, $region)', (v) => {
 
   it('fits each managed policy in the 6,144-character limit', () => {
     for (const doc of [cfnServices, cfnIam, cfnEdge, boundary]) expect(JSON.stringify(doc).length).toBeLessThanOrEqual(6144);
+  });
+});
+
+describe('RegionalHubStack template generator S3 grants', () => {
+  it('limits the regional Lambda asset bucket calls to buckets this account owns', () => {
+    const app = new cdk.App();
+    const env = { account: ACCOUNT, region: PRIMARY };
+    const tables = new cdk.Stack(app, 'Tables', { env });
+    const table = (id: string) => new dynamodb.Table(tables, id, {
+      partitionKey: { name: 'id', type: dynamodb.AttributeType.STRING },
+    });
+    const stack = new RegionalHubStack(app, 'Hub', {
+      env, regionalHubsTable: table('Hubs'), amiTable: table('Amis'), workstationTable: table('Workstations'),
+      pascalCaseName: 'MediaResourceManager', acronym: 'MRM',
+    });
+    const statements: Statement[] = Object.values(Template.fromStack(stack).findResources('AWS::IAM::Policy'))
+      .flatMap((p: any) => p.Properties.PolicyDocument.Statement);
+    const assets = statements.filter(s => JSON.stringify(s.Resource).includes('-lambda-assets-'));
+    expect(assets.length).toBeGreaterThan(0);
+    const bucket = `arn:aws:s3:::mrm-lambda-assets-${ACCOUNT}-us-west-2`;
+    const doc = { Statement: assets };
+    const own = { 'aws:ResourceAccount': ACCOUNT };
+    const other = { 'aws:ResourceAccount': '111122223333' };
+    for (const [action, resource] of [['s3:PutObject', `${bucket}/lambda/x/0.zip`], ['s3:GetObject', `${bucket}/lambda/x/0.zip`],
+      ['s3:ListBucket', bucket], ['s3:PutEncryptionConfiguration', bucket], ['s3:PutBucketPublicAccessBlock', bucket]]) {
+      expect(`${action} ${allowed(doc, action, resource, own)}`).toBe(`${action} true`);
+      expect(`${action} ${allowed(doc, action, resource, other)}`).toBe(`${action} false`);
+    }
+    // CreateBucket can only make a bucket in the caller's own account.
+    expect(allowed(doc, 's3:CreateBucket', bucket, {})).toBe(true);
+    expect(allowed(doc, 's3:PutObject', `${bucket}/lambda/x/0.zip`, {})).toBe(false);
   });
 });
 

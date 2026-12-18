@@ -171,16 +171,31 @@ async function lookupHostedZoneName(hostedZoneId) {
 
 // Copy Lambda assets from source bucket (us-east-1) to target region bucket
 // Returns the regional bucket name and keys for each Lambda
+//
+// Bucket names are global, so every call names this account as the expected
+// owner (ExpectedBucketOwner). A bucket of that name owned by another account
+// fails the call with 403, and the copy stops before any object is written.
 async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, accountId) {
+  if (!accountId) throw new Error('Account ID is required to check the Lambda asset bucket owner');
   const regionalBucketName = `${acronym.toLowerCase()}-lambda-assets-${accountId}-${targetRegion}`;
   const regionalS3 = new S3Client({ region: targetRegion });
+  const owner = { ExpectedBucketOwner: accountId };
   
-  // Ensure regional bucket exists
+  // Ensure regional bucket exists. Only a 404 creates it; any other error
+  // (403 for another owner, 301 or 400 for a bucket in another region) stops.
   try {
-    await regionalS3.send(new HeadBucketCommand({ Bucket: regionalBucketName }));
+    await regionalS3.send(new HeadBucketCommand({ Bucket: regionalBucketName, ...owner }));
     console.log(`Regional bucket ${regionalBucketName} already exists`);
   } catch (error) {
-    if (error.name === 'NotFound' || error.$metadata?.httpStatusCode === 404) {
+    const status = error.$metadata?.httpStatusCode;
+    if (status === 403) {
+      throw new Error(`Bucket ${regionalBucketName} is not owned by account ${accountId} or is not readable by this role. ` +
+        'Hub Lambda code is not copied to it. Check the bucket owner before you retry.');
+    }
+    if (status === 301 || error.name === 'PermanentRedirect') {
+      throw new Error(`Bucket ${regionalBucketName} exists outside ${targetRegion}. Hub Lambda code is not copied to it.`);
+    }
+    if (error.name === 'NotFound' || status === 404) {
       console.log(`Creating regional bucket ${regionalBucketName}`);
       
       // Create bucket (LocationConstraint not needed for us-east-1)
@@ -193,6 +208,7 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
       // Enable encryption
       await regionalS3.send(new PutBucketEncryptionCommand({
         Bucket: regionalBucketName,
+        ...owner,
         ServerSideEncryptionConfiguration: {
           Rules: [{ ApplyServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } }]
         }
@@ -201,6 +217,7 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
       // Block public access
       await regionalS3.send(new PutPublicAccessBlockCommand({
         Bucket: regionalBucketName,
+        ...owner,
         PublicAccessBlockConfiguration: {
           BlockPublicAcls: true,
           BlockPublicPolicy: true,
@@ -225,9 +242,11 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
     
     try {
       // Read from source bucket (us-east-1)
+      // The CDK asset bucket is in this account too.
       const getResponse = await s3.send(new GetObjectCommand({
         Bucket: asset.bucket,
-        Key: asset.key
+        Key: asset.key,
+        ...owner
       }));
       
       // Convert stream to buffer
@@ -243,7 +262,8 @@ async function copyLambdaAssetsToRegion(lambdaAssets, targetRegion, acronym, acc
         Bucket: regionalBucketName,
         Key: regionalKey,
         Body: body,
-        ContentType: 'application/zip'
+        ContentType: 'application/zip',
+        ...owner
       }));
       
       regionalAssets[name] = {
@@ -429,6 +449,7 @@ exports.handler = async (event) => {
 
 // Exported for tests.
 exports.generateCloudFormationTemplate = generateCloudFormationTemplate;
+exports.copyLambdaAssetsToRegion = copyLambdaAssetsToRegion;
 
 function generateCloudFormationTemplate(config) {
   const {
