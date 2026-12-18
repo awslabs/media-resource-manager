@@ -357,11 +357,32 @@ export class StorageStack extends cdk.Stack {
         ACRONYM: props.acronym,
         REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
         AWS_ACCOUNT_ID: this.account,
+        // Attachments decide which workstations each ONTAP volume's NFS
+        // export rule allows.
+        STORAGE_TABLE_NAME: props.storageTable.tableName,
+        WORKSTATION_TABLE_NAME: props.workstationTable.tableName,
       },
     });
 
     // Grant CIFS configurator permissions to read regional hubs table (for routing)
     props.regionalHubsTable.grantReadData(this.functions.configureOntapCifs);
+    props.storageTable.grantReadData(this.functions.configureOntapCifs);
+    props.workstationTable.grantReadData(this.functions.configureOntapCifs);
+    if (props.dataEncryptionKey) {
+      props.dataEncryptionKey.grantDecrypt(this.functions.configureOntapCifs);
+    }
+
+    // Applies each ONTAP volume's access rules (NFS export rule for the
+    // attached workstations, SMB share ACL) on deploy. Change Version to apply
+    // them again on a later deploy.
+    const ontapAccessProvider = new cr.Provider(this, 'OntapAccessSyncProvider', {
+      onEventHandler: this.functions.configureOntapCifs,
+    });
+    new cdk.CustomResource(this, 'OntapAccessSync', {
+      serviceToken: ontapAccessProvider.serviceToken,
+      // '2': only storage attached with Auto mount on counts.
+      properties: { Version: '2' },
+    });
 
     // Grant CIFS configurator permissions to invoke regional Lambdas
     this.functions.configureOntapCifs.addToRolePolicy(new iam.PolicyStatement({
@@ -491,12 +512,19 @@ export class StorageStack extends cdk.Stack {
       environment: {
         STORAGE_TABLE_NAME: props.storageTable.tableName,
         WORKSTATION_TABLE_NAME: props.workstationTable.tableName,
+        // Defined in DcvInfrastructureStack (addWorkstationS3Access)
+        WORKSTATION_S3_ACCESS_FUNCTION: `${props.acronym.toLowerCase()}-workstation-s3-access`,
       },
     });
 
     // Grant S3 Mount Manager permissions
     props.storageTable.grantReadData(this.functions.s3MountManager);
     props.workstationTable.grantReadData(this.functions.s3MountManager);
+    this.functions.s3MountManager.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:${this.partition}:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-workstation-s3-access`],
+    }));
 
     // SSM permissions for running commands on instances
     this.functions.s3MountManager.addToRolePolicy(new iam.PolicyStatement({
@@ -530,12 +558,15 @@ export class StorageStack extends cdk.Stack {
       environment: {
         STORAGE_TABLE_NAME: props.storageTable.tableName,
         WORKSTATION_TABLE_NAME: props.workstationTable.tableName,
+        // Applies the ONTAP export rules before a mount (configure-ontap-cifs)
+        ONTAP_ACCESS_SYNC_FUNCTION: this.functions.configureOntapCifs.functionName,
       },
     });
 
     // Grant NFS Mount Manager permissions
     props.storageTable.grantReadData(this.functions.nfsMountManager);
     props.workstationTable.grantReadData(this.functions.nfsMountManager);
+    this.functions.configureOntapCifs.grantInvoke(this.functions.nfsMountManager);
 
     // SSM permissions for running commands on instances
     this.functions.nfsMountManager.addToRolePolicy(new iam.PolicyStatement({

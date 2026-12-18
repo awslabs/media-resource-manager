@@ -44,6 +44,7 @@ export interface InfrastructureStackProps extends cdk.StackProps {
     domainName: string;
     dnsServerIps: string[];
     serviceAccountSecretArn: string;
+    fsxShareAccountSecretArn?: string;
     size?: 'Small' | 'Large';
     netbiosName?: string;
     description?: string;

@@ -1245,6 +1245,11 @@ async function updateWorkstation(instanceId, updateData) {
         }
       }
       
+      // Mountpoint for S3 grants follow the attachments on every workstation
+      await requestS3AccessSync(instanceId);
+      // So do the FSx for ONTAP NFS export rules
+      await requestOntapAccessSync(instanceId);
+
       // Trigger NFS mount manager for Linux/macOS
       if ((platform === 'linux' || platform === 'macos') && process.env.FSX_NFS_MOUNT_MANAGER_FUNCTION_ARN) {
         try {
@@ -1275,6 +1280,42 @@ async function updateWorkstation(instanceId, updateData) {
       headers: { 'Content-Type': 'application/json', ...corsHeaders },
       body: JSON.stringify({ error: 'Failed to update workstation' })
     };
+  }
+}
+
+/**
+ * Ask lambda/workstation-s3-access to sync every Mountpoint for S3 grant
+ * (asynchronous, like the mount manager triggers).
+ */
+async function requestS3AccessSync(instanceId) {
+  if (!process.env.WORKSTATION_S3_ACCESS_FUNCTION) return;
+  try {
+    await lambdaClient.send(new InvokeCommand({
+      FunctionName: process.env.WORKSTATION_S3_ACCESS_FUNCTION,
+      InvocationType: 'Event',
+      Payload: JSON.stringify({ action: 'sync' }),
+    }));
+    console.log(`Workstation S3 access sync requested after a change to ${instanceId}`);
+  } catch (error) {
+    console.error('Failed to request workstation S3 access sync for', instanceId + ':', error.name, error.message);
+  }
+}
+
+/**
+ * Ask the configure-ontap-cifs function to rewrite every FSx for ONTAP NFS
+ * export rule from the current attachments (asynchronous).
+ */
+async function requestOntapAccessSync(instanceId) {
+  if (!process.env.ONTAP_ACCESS_SYNC_FUNCTION) return;
+  try {
+    await lambdaClient.send(new InvokeCommand({
+      FunctionName: process.env.ONTAP_ACCESS_SYNC_FUNCTION,
+      InvocationType: 'Event',
+      Payload: JSON.stringify({ action: 'syncAccess' }),
+    }));
+    console.log(`ONTAP access sync requested after a change to ${instanceId}`);
+  } catch (error) {
+    console.error('Failed to request ONTAP access sync for', instanceId + ':', error.name, error.message);
   }
 }
 
@@ -1321,6 +1362,13 @@ async function deleteWorkstation(instanceId) {
       TableName: process.env.WORKSTATION_TABLE_NAME,
       Key: { instanceId }
     }));
+
+    if (Object.values(workstationResult.Item?.storageConfig || {}).some((c) => c?.type === 'mountpoint-s3')) {
+      await requestS3AccessSync(instanceId);
+    }
+    if (Object.keys(workstationResult.Item?.storageConfig || {}).length > 0) {
+      await requestOntapAccessSync(instanceId);
+    }
     
     return {
       statusCode: 200,

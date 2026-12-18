@@ -12,6 +12,7 @@ const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
 const { DynamoDBDocumentClient, GetCommand } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, SendCommandCommand, GetCommandInvocationCommand } = require('@aws-sdk/client-ssm');
 const { EC2Client, DescribeInstancesCommand } = require('@aws-sdk/client-ec2');
+const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { requireAdmin } = require('../shared/authz');
 const { requestSummary } = require('../shared/log-redact');
 
@@ -19,9 +20,13 @@ const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
 const ssm = new SSMClient({ region: process.env.AWS_REGION });
 const ec2 = new EC2Client({ region: process.env.AWS_REGION });
+const lambdaClient = new LambdaClient({ region: process.env.AWS_REGION });
 
 const STORAGE_TABLE_NAME = process.env.STORAGE_TABLE_NAME;
 const WORKSTATION_TABLE_NAME = process.env.WORKSTATION_TABLE_NAME;
+const WORKSTATION_S3_ACCESS_FUNCTION = process.env.WORKSTATION_S3_ACCESS_FUNCTION;
+// IAM changes take a few seconds to reach the workstation's role session.
+const GRANT_PROPAGATION_MS = Number(process.env.GRANT_PROPAGATION_MS ?? 15000);
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -133,6 +138,19 @@ async function mountS3Storage(instanceId, storageId) {
     const instance = instanceInfo.Reservations[0]?.Instances[0];
     if (!instance || instance.State.Name !== 'running') {
         throw new Error(`Instance ${instanceId} is not running`);
+    }
+
+    // The workstation role reaches the bucket only while the storage is
+    // attached to this workstation with auto mount on.
+    if (workstation.storageConfig?.[storageId]?.autoMount !== true) {
+        throw new Error(`Storage ${storageId} is not attached to ${instanceId} with auto mount on`);
+    }
+    const access = await syncStorageAccess();
+    if ((access.full || []).includes(storageId)) {
+        throw new Error(access.message || `Mountpoint for S3 access is full: storage ${storageId} has no grant`);
+    }
+    if (access.changed) {
+        await new Promise(resolve => setTimeout(resolve, GRANT_PROPAGATION_MS));
     }
     
     // Generate systemd service name (sanitized)
@@ -255,6 +273,9 @@ echo "S3 storage unmounted successfully"
     }));
     
     const result = await waitForCommand(commandResult.Command.CommandId, instanceId, 60);
+
+    // Keep the grant only while the storage is attached with auto mount on.
+    await syncStorageAccess();
     
     if (result.Status === 'Success') {
         return {
@@ -515,6 +536,23 @@ else
     exit 1
 fi
 `;
+}
+
+/**
+ * Update the Mountpoint for S3 grants on the workstation role
+ * (lambda/workstation-s3-access). Returns { changed, full, message }.
+ */
+async function syncStorageAccess() {
+    const response = await lambdaClient.send(new InvokeCommand({
+        FunctionName: WORKSTATION_S3_ACCESS_FUNCTION,
+        Payload: JSON.stringify({ action: 'sync' }),
+    }));
+    const text = response.Payload ? Buffer.from(response.Payload).toString() : '';
+    const payload = text ? JSON.parse(text) : {};
+    if (response.FunctionError) {
+        throw new Error(`Storage access update failed: ${payload.errorMessage || response.FunctionError}`);
+    }
+    return payload;
 }
 
 /**

@@ -21,6 +21,9 @@ interface IdentityParams {
   DomainName?: string;
 }
 
+/** sAMAccountName of the MRM-managed FSx share account (managed mode). */
+export const FSX_SHARE_USERNAME = 'MRM-FsxShare';
+
 /**
  * Configuration for `adMode === 'connector'`: MRM will provision an AWS AD
  * Connector directory that proxies to the customer's existing Active
@@ -39,6 +42,15 @@ export interface AdConnectorConfig {
    * must live in the same account/region as MRM.
    */
   serviceAccountSecretArn: string;
+  /**
+   * Optional ARN of a Secrets Manager secret containing `{"username": "...",
+   * "password": "..."}` for a domain user that has access only to the FSx
+   * for Windows shares. Standalone (not domain-joined) Windows workstations
+   * mount FSx for Windows storage with this account. Without it, they don't
+   * mount FSx for Windows storage; the service account above is never sent
+   * to a workstation.
+   */
+  fsxShareAccountSecretArn?: string;
   /** 'Small' (default) or 'Large'. */
   size?: 'Small' | 'Large';
   /** Optional NetBIOS name; auto-derived from the domain if omitted. */
@@ -101,6 +113,13 @@ export class IdentityConstruct extends Construct {
    * modes.
    */
   public readonly serviceAccountSecretArn: string;
+  /**
+   * ARN of the FSx share account secret: a non-admin domain user that
+   * standalone Windows workstations use to mount FSx for Windows storage.
+   * MRM-managed in `'managed'` mode; optional and customer-supplied in
+   * `'connector'` mode. Published at `/Identity/FsxShareAccountSecretArn`.
+   */
+  public readonly fsxShareAccountSecretArn?: string;
 
   private readonly pascalCaseName: string;
   private readonly acronym: string;
@@ -120,6 +139,7 @@ export class IdentityConstruct extends Construct {
     let domainName: string;
     let dnsIps: string[];
     let serviceAccountSecretArn: string;
+    let fsxShareAccountSecretArn: string | undefined;
 
     if (adMode === 'connector') {
       if (!props.adConnectorConfig) {
@@ -156,6 +176,7 @@ export class IdentityConstruct extends Construct {
       this.directoryId = connectorProps.directoryId;
       dnsIps = cfg.dnsServerIps;
       serviceAccountSecretArn = cfg.serviceAccountSecretArn;
+      fsxShareAccountSecretArn = cfg.fsxShareAccountSecretArn || undefined;
 
       // Directory Service Data API is deliberately NOT enabled on the AD
       // Connector: EnableDirectoryDataAccess returns
@@ -225,6 +246,24 @@ export class IdentityConstruct extends Construct {
         },
       });
 
+      // Non-admin domain user for FSx for Windows mounts on standalone
+      // workstations. Its password is the only domain credential written to
+      // a workstation's SMB mount secret.
+      const fsxShareSecret = new secretsmanager.Secret(this, 'FsxShareAccountSecret', {
+        secretName: `/${props.pascalCaseName}/Identity/FsxShareAccountCredentials`,
+        description: 'FSx for Windows share account (domain user, not an administrator)',
+        encryptionKey: props.encryptionKey,
+        generateSecretString: {
+          secretStringTemplate: JSON.stringify({ username: FSX_SHARE_USERNAME }),
+          generateStringKey: 'password',
+          excludeCharacters: '"@/\\',
+          includeSpace: false,
+          passwordLength: 32,
+          requireEachIncludedType: true,
+        },
+      });
+      fsxShareAccountSecretArn = fsxShareSecret.secretArn;
+
       this.directoryId = this.managedAd.ref;
       dnsIps = [
         cdk.Fn.select(0, this.managedAd.attrDnsIpAddresses),
@@ -244,6 +283,7 @@ export class IdentityConstruct extends Construct {
       this.createAdUsers(
         resourceAdminSecret,
         adConnectorSecret,
+        fsxShareSecret,
         props.userTableName,
         props.pascalCaseName,
         props.encryptionKey,
@@ -258,6 +298,7 @@ export class IdentityConstruct extends Construct {
     // ─── Common wiring (both modes) ───
 
     this.serviceAccountSecretArn = serviceAccountSecretArn;
+    this.fsxShareAccountSecretArn = fsxShareAccountSecretArn;
 
     // Route 53 Resolver rule forwarding AD-domain DNS queries to the
     // appropriate DC IPs (Managed AD's in managed mode, customer's in
@@ -273,6 +314,7 @@ export class IdentityConstruct extends Construct {
       serviceAccountSecretArn,
       props.pascalCaseName,
       adMode,
+      fsxShareAccountSecretArn,
     );
 
     // Common CFN output for the domain name.
@@ -342,6 +384,7 @@ export class IdentityConstruct extends Construct {
   private createAdUsers(
     resourceAdminSecret: secretsmanager.Secret,
     adConnectorSecret: secretsmanager.Secret,
+    fsxShareSecret: secretsmanager.Secret,
     userTableName: string,
     pascalCaseName: string,
     encryptionKey?: kms.IKey
@@ -392,6 +435,7 @@ export class IdentityConstruct extends Construct {
         `arn:aws:ds:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:directory/${managedAd.ref}`,
         resourceAdminSecret.secretArn,
         adConnectorSecret.secretArn,
+        fsxShareSecret.secretArn,
         `arn:aws:dynamodb:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:table/${userTableName}`,
         `arn:aws:ssm:${cdk.Stack.of(this).region}:${cdk.Stack.of(this).account}:parameter/${pascalCaseName}/Identity/ActiveDirectoryDomainName`,
       ],
@@ -429,27 +473,48 @@ export class IdentityConstruct extends Construct {
       },
     });
 
-    this.createResourceAdminPasswordRefresh(managedAd.ref, resourceAdminSecret, encryptionKey);
+    // Plain domain user (Domain Users only, no admin group).
+    new cdk.CustomResource(this, 'FsxShareUser', {
+      serviceToken: provider.serviceToken,
+      properties: {
+        DirectoryId: managedAd.ref,
+        Username: FSX_SHARE_USERNAME,
+        SecretArn: fsxShareSecret.secretArn,
+        IsAdmin: 'false',
+        Version: '1',
+      },
+    });
+
+    this.createPasswordRefresh(managedAd.ref, 'ResourceAdmin', resourceAdminSecret,
+      'ResourceAdmin sign-in and FSx for Windows storage stop working', encryptionKey);
+    this.createPasswordRefresh(managedAd.ref, 'FsxShare', fsxShareSecret,
+      'FSx for Windows mounts on standalone workstations stop working', encryptionKey, FSX_SHARE_USERNAME);
   }
 
   /**
-   * Managed-AD-only: every 30 days, set ResourceAdmin's password to its stored
-   * value. AWS Managed Microsoft AD expires passwords after the directory's
-   * maximum password age (42 days by default), and the Directory Service APIs
-   * cannot mark a password as never expiring. An administrative reset to the
-   * same value restarts the password age, and everything that reads the
-   * secret keeps working. A failed run raises, which shows in the function's
-   * Errors metric and the alarm below.
+   * Managed-AD-only: every 30 days, set an MRM account's password to its
+   * stored value. AWS Managed Microsoft AD expires passwords after the
+   * directory's maximum password age (42 days by default), and the Directory
+   * Service APIs cannot mark a password as never expiring. An administrative
+   * reset to the same value restarts the password age, and everything that
+   * reads the secret keeps working. A failed run raises, which shows in the
+   * function's Errors metric and the alarm below.
+   *
+   * `name` names the constructs and the function; `username` (default
+   * `name`) is the account's sAMAccountName.
    */
-  private createResourceAdminPasswordRefresh(
+  private createPasswordRefresh(
     directoryId: string,
-    resourceAdminSecret: secretsmanager.Secret,
+    name: string,
+    secret: secretsmanager.Secret,
+    impact: string,
     encryptionKey?: kms.IKey,
+    username: string = name,
   ) {
     const stack = cdk.Stack.of(this);
-    const fn = new lambda.Function(this, 'ResourceAdminPasswordRefreshFunction', {
-      functionName: `${this.acronym.toLowerCase()}-resourceadmin-password-refresh`,
-      description: 'Sets the ResourceAdmin password to its stored value so the directory password age does not expire it',
+    const fn = new lambda.Function(this, `${name}PasswordRefreshFunction`, {
+      functionName: `${this.acronym.toLowerCase()}-${name.toLowerCase()}-password-refresh`,
+      description: `Sets the ${username} password to its stored value so the directory password age does not expire it`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.scheduled_reset_handler',
       code: lambda.Code.fromAsset(path.join(__dirname, '../../lambda/ad-user-manager')),
@@ -458,8 +523,8 @@ export class IdentityConstruct extends Construct {
       environmentEncryption: encryptionKey,
       environment: {
         DIRECTORY_ID: directoryId,
-        USERNAME: 'ResourceAdmin',
-        SECRET_ARN: resourceAdminSecret.secretArn, // pragma: allowlist secret
+        USERNAME: username,
+        SECRET_ARN: secret.secretArn, // pragma: allowlist secret
       },
     });
 
@@ -471,23 +536,23 @@ export class IdentityConstruct extends Construct {
     fn.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
-      resources: [resourceAdminSecret.secretArn],
+      resources: [secret.secretArn],
     }));
     if (encryptionKey) {
       // The secret and the function's environment use this key.
       encryptionKey.grantDecrypt(fn);
     }
 
-    new events.Rule(this, 'ResourceAdminPasswordRefreshSchedule', {
+    new events.Rule(this, `${name}PasswordRefreshSchedule`, {
       description: 'Every 30 days, inside the 42-day default maximum password age',
       schedule: events.Schedule.rate(cdk.Duration.days(30)),
       targets: [new targets.LambdaFunction(fn)],
     });
 
-    new cloudwatch.Alarm(this, 'ResourceAdminPasswordRefreshAlarm', {
-      alarmName: `${this.acronym}-ResourceAdmin-Password-Refresh-Failed`,
-      alarmDescription: 'The scheduled ResourceAdmin password reset failed. Check the function logs; '
-        + 'if it keeps failing, ResourceAdmin sign-in and FSx for Windows storage stop working when the password expires.',
+    new cloudwatch.Alarm(this, `${name}PasswordRefreshAlarm`, {
+      alarmName: `${this.acronym}-${name}-Password-Refresh-Failed`,
+      alarmDescription: `The scheduled ${username} password reset failed. Check the function logs; `
+        + `if it keeps failing, ${impact} when the password expires.`,
       metric: fn.metricErrors({ period: cdk.Duration.days(1), statistic: 'Sum' }),
       threshold: 1,
       evaluationPeriods: 1,
@@ -599,6 +664,7 @@ export class IdentityConstruct extends Construct {
     serviceAccountSecretArn: string,
     pascalCaseName: string,
     adMode: 'managed' | 'connector',
+    fsxShareAccountSecretArn?: string,
   ) {
     // Domain information — same well-known parameter paths in both modes.
     new ssm.StringParameter(this, 'DomainNameParameter', {
@@ -653,6 +719,18 @@ export class IdentityConstruct extends Construct {
         + "and can create/enable/disable/delete users; 'connector' = MRM is a "
         + "read-only tenant of a customer-supplied AD via AD Connector.",
     });
+
+    // The FSx share account: the only domain credential the SMB mount
+    // manager writes to a standalone workstation's mount secret.
+    if (fsxShareAccountSecretArn) {
+      new ssm.StringParameter(this, 'FsxShareAccountSecretArnParameter', {
+        parameterName: `/${pascalCaseName}/Identity/FsxShareAccountSecretArn`,
+        stringValue: fsxShareAccountSecretArn,
+        description:
+          'ARN of the FSx share account secret ({username, password}): a domain user, not an '
+          + 'administrator, that standalone Windows workstations use to mount FSx for Windows storage.',
+      });
+    }
   }
 
   private createDnsResolver(

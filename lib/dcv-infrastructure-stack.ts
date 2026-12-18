@@ -26,6 +26,8 @@ export interface DcvInfrastructureStackProps extends cdk.StackProps {
   pascalCaseName: string;
   acronym: string;
   workstationTableName?: string;
+  /** With workstationTableName: grants Mountpoint for S3 storage to the workstations it is attached to. */
+  storageTableName?: string;
   dcvCertificateArn?: string;
   dcvDomainName?: string;
   dcvCertificateContent?: string;  // PEM certificate content for Connection Gateway TLS
@@ -954,27 +956,9 @@ ${connectionGatewayInstallScript}`;
             }),
           ],
         }),
-        // S3 access for Mountpoint S3 storage mounts
-        MountpointS3Access: new iam.PolicyDocument({
-          statements: [
-            new iam.PolicyStatement({
-              effect: iam.Effect.ALLOW,
-              actions: [
-                's3:ListBucket',
-              ],
-              resources: ['arn:aws:s3:::*'],
-            }),
-            new iam.PolicyStatement({
-              effect: iam.Effect.ALLOW,
-              actions: [
-                's3:GetObject',
-                's3:PutObject',
-                's3:DeleteObject',
-              ],
-              resources: ['arn:aws:s3:::*/*'],
-            }),
-          ],
-        }),
+        // Mountpoint for S3 storage access is granted per storage by the
+        // workstation S3 access function below, to the workstations the
+        // storage is attached to.
         // Workstations have no use for the product's own buckets. The names
         // match the bucket definitions in frontend-stack.ts, imagebuilder-construct.ts,
         // this stack's NLB logs bucket, storage-stack.ts (media logs),
@@ -1057,6 +1041,10 @@ ${connectionGatewayInstallScript}`;
         `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Workstation/*/SmbMount-*`,
       ],
     }));
+
+    if (props.workstationTableName && props.storageTableName) {
+      this.addWorkstationS3Access(props, workstationInstanceRole, props.workstationTableName, props.storageTableName);
+    }
 
     // Store the secret ARN in SSM for cross-stack references (secret name has random suffix)
     new ssm.StringParameter(this, 'StandaloneAdminPasswordSecretArnParameter', {
@@ -1201,6 +1189,90 @@ ${connectionGatewayInstallScript}`;
         dataEncryptionKey: props.dataEncryptionKey,
       });
     }
+  }
+
+  /**
+   * Mountpoint for S3 storage access (lambda/workstation-s3-access): the
+   * grants for every storage, each scoped to the workstations the storage is
+   * attached to, packed into a fixed set of customer managed policies on the
+   * workstation role. The S3 mount manager and the workstation manager call
+   * the function when attachments change. The custom resource syncs every
+   * storage on each deploy that changes its properties, which grants
+   * existing attachments on upgrade.
+   */
+  private addWorkstationS3Access(
+    props: DcvInfrastructureStackProps,
+    role: iam.Role,
+    workstationTableName: string,
+    storageTableName: string,
+  ): void {
+    const policyPath = `/${props.pascalCaseName}/workstation-s3/`;
+    const policyArns = `arn:${this.partition}:iam::${this.account}:policy${policyPath}*`;
+
+    const fn = new lambda.Function(this, 'WorkstationS3AccessFunction', {
+      functionName: `${props.acronym.toLowerCase()}-workstation-s3-access`,
+      runtime: lambda.Runtime.NODEJS_22_X,
+      handler: 'index.handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/workstation-s3-access')),
+      description: 'Grant Mountpoint for S3 storage to the workstations it is attached to',
+      timeout: cdk.Duration.minutes(5),
+      environmentEncryption: props.dataEncryptionKey,
+      environment: {
+        STORAGE_TABLE_NAME: storageTableName,
+        WORKSTATION_TABLE_NAME: workstationTableName,
+        WORKSTATION_ROLE_NAME: role.roleName,
+        POLICY_PATH: policyPath,
+        POLICY_NAME_PREFIX: `${props.pascalCaseName}-WorkstationS3-`,
+        // With the role's 3 AWS managed policies, 7 of the default 10 per role
+        POLICY_COUNT: '4',
+        POLICY_ARN_BASE: `arn:${this.partition}:iam::${this.account}:policy`,
+        S3_ARN_BASE: `arn:${this.partition}:s3:::`,
+      },
+    });
+
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['dynamodb:GetItem', 'dynamodb:Scan'],
+      resources: [workstationTableName, storageTableName].map(
+        (name) => `arn:${this.partition}:dynamodb:${this.region}:${this.account}:table/${name}`),
+    }));
+    props.dataEncryptionKey?.grantDecrypt(fn);
+
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: [
+        'iam:CreatePolicy',
+        'iam:CreatePolicyVersion',
+        'iam:DeletePolicy',
+        'iam:DeletePolicyVersion',
+        'iam:GetPolicy',
+        'iam:GetPolicyVersion',
+        'iam:ListPolicyVersions',
+      ],
+      resources: [policyArns],
+    }));
+    // ListPolicies has no resource-level permissions.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['iam:ListPolicies'],
+      resources: ['*'],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['iam:ListAttachedRolePolicies'],
+      resources: [role.roleArn],
+    }));
+    // Only this function's own policies can be attached to the role.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['iam:AttachRolePolicy', 'iam:DetachRolePolicy'],
+      resources: [role.roleArn],
+      conditions: { ArnLike: { 'iam:PolicyARN': policyArns } },
+    }));
+
+    const provider = new cr.Provider(this, 'WorkstationS3AccessProvider', {
+      onEventHandler: fn,
+    });
+    new cdk.CustomResource(this, 'WorkstationS3Access', {
+      serviceToken: provider.serviceToken,
+      // Change Version to sync every storage again on the next deploy.
+      properties: { Version: '1' },
+    });
   }
 
   /**

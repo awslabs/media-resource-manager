@@ -12,6 +12,8 @@
 export {};
 
 const AD_PASSWORD = 'ad-service-account-test-pw'; // pragma: allowlist secret
+const SHARE_PASSWORD = 'fsx-share-account-test-pw'; // pragma: allowlist secret
+const SHARE_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:/MediaResourceManager/Identity/FsxShareAccountCredentials-XyZ123'; // pragma: allowlist secret
 const ONTAP_ADMIN_PASSWORD = 'ontap-admin-test-pw'; // pragma: allowlist secret
 const SMB_PASSWORD = 'ontap-smb-user-test-pw'; // pragma: allowlist secret
 const INSTANCE_ID = 'i-0123456789abcdef0';
@@ -22,6 +24,12 @@ type Call = { kind: string; input: any };
 const mockCalls: Call[] = [];
 const mockState: {
   workstation: any;
+  // Rows a Scan of the workstation table returns (re-sync).
+  workstations: any[];
+  // Instance state DescribeInstances reports.
+  instanceState: string;
+  // SSM agent ping status DescribeInstanceInformation reports.
+  ssmPing: string;
   storage: Record<string, any>;
   secretExists: boolean;
   failPutSecret: boolean;
@@ -31,7 +39,7 @@ const mockState: {
   pendingDeletion: number;
   createFailure: string | null;
   createdArn: string | null;
-} = { workstation: null, storage: {}, secretExists: false, failPutSecret: false, purgeAttempts: 0, pendingDeletion: 0, createFailure: null, createdArn: null };
+} = { workstation: null, workstations: [], instanceState: 'running', ssmPing: 'Online', storage: {}, secretExists: false, failPutSecret: false, purgeAttempts: 0, pendingDeletion: 0, createFailure: null, createdArn: null };
 
 function mockCommand(kind: string) {
   return class {
@@ -44,10 +52,23 @@ jest.mock('@aws-sdk/client-dynamodb', () => ({ DynamoDBClient: class {} }), { vi
 jest.mock('@aws-sdk/lib-dynamodb', () => ({
   GetCommand: mockCommand('Get'),
   ScanCommand: mockCommand('Scan'),
+  UpdateCommand: mockCommand('Update'),
   DynamoDBDocumentClient: {
     from: () => ({
       send: async (cmd: Call) => {
-        if (cmd.kind === 'Get' && cmd.input.TableName === 'mrm-workstations') return { Item: mockState.workstation };
+        if (cmd.kind === 'Update') {
+          mockCalls.push(cmd);
+          if (/REMOVE smbScriptPending/.test(cmd.input.UpdateExpression)) {
+            const w = mockState.workstations.find((x) => x.instanceId === cmd.input.Key.instanceId) ?? mockState.workstation;
+            if (!w?.smbScriptPending) throw Object.assign(new Error('conditional'), { name: 'ConditionalCheckFailedException' });
+          }
+          return {};
+        }
+        if (cmd.kind === 'Get' && cmd.input.TableName === 'mrm-workstations') {
+          const id = cmd.input.Key.instanceId;
+          return { Item: mockState.workstations.find((w) => w.instanceId === id) ?? mockState.workstation };
+        }
+        if (cmd.kind === 'Scan' && cmd.input.TableName === 'mrm-workstations') return { Items: mockState.workstations };
         if (cmd.kind === 'Get' && cmd.input.TableName === 'mrm-storage') return { Item: mockState.storage[cmd.input.Key.storageId] };
         return { Items: [] };
       },
@@ -58,10 +79,14 @@ jest.mock('@aws-sdk/lib-dynamodb', () => ({
 jest.mock('@aws-sdk/client-ssm', () => ({
   GetParameterCommand: mockCommand('GetParameter'),
   SendCommandCommand: mockCommand('SendCommand'),
+  DescribeInstanceInformationCommand: mockCommand('DescribeInstanceInformation'),
   SSMClient: class {
     async send(cmd: Call) {
       mockCalls.push(cmd);
       if (cmd.kind === 'SendCommand') return { Command: { CommandId: 'cmd-1' } };
+      if (cmd.kind === 'DescribeInstanceInformation') {
+        return { InstanceInformationList: [{ PingStatus: mockState.ssmPing }] };
+      }
       const values: Record<string, string> = {
         '/MediaResourceManager/Identity/ActiveDirectoryDomainName': 'example.internal',
         '/MediaResourceManager/Identity/AdServiceAccountSecretArn': 'ad-secret', // pragma: allowlist secret
@@ -76,7 +101,7 @@ jest.mock('@aws-sdk/client-ec2', () => ({
   DescribeInstancesCommand: mockCommand('DescribeInstances'),
   EC2Client: class {
     async send() {
-      return { Reservations: [{ Instances: [{ State: { Name: 'running' } }] }] };
+      return { Reservations: [{ Instances: [{ State: { Name: mockState.instanceState } }] }] };
     }
   },
 }), { virtual: true });
@@ -105,6 +130,9 @@ jest.mock('@aws-sdk/client-secrets-manager', () => {
           case 'GetSecretValue':
             if (cmd.input.SecretId === 'ad-secret') { // pragma: allowlist secret
               return { SecretString: JSON.stringify({ username: 'svc-mrm', password: AD_PASSWORD }) };
+            }
+            if (cmd.input.SecretId === SHARE_SECRET_ARN) {
+              return { SecretString: JSON.stringify({ username: 'MRM-FsxShare', password: SHARE_PASSWORD }) };
             }
             return {
               SecretString: JSON.stringify({
@@ -147,6 +175,7 @@ process.env.WORKSTATION_TABLE_NAME = 'mrm-workstations';
 process.env.PASCAL_CASE_NAME = 'MediaResourceManager';
 process.env.ACRONYM = 'MRM';
 process.env.AWS_REGION = 'us-east-1';
+process.env.FSX_SHARE_ACCOUNT_SECRET_ARN = SHARE_SECRET_ARN; // pragma: allowlist secret
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { handler } = require('../lambda/fsx-smb-mount-manager/index.js');
@@ -160,7 +189,7 @@ const sentScript = () => {
   return (sent[0].input.Parameters.commands as string[]).join('\n');
 };
 const expectNoPassword = (text: string) => {
-  for (const pw of [AD_PASSWORD, ONTAP_ADMIN_PASSWORD, SMB_PASSWORD]) expect(text).not.toContain(pw);
+  for (const pw of [AD_PASSWORD, SHARE_PASSWORD, ONTAP_ADMIN_PASSWORD, SMB_PASSWORD]) expect(text).not.toContain(pw);
 };
 
 const FSX_WINDOWS = { storageId: 'st-win', type: 'fsx-windows', name: 'Media', fsxDnsName: 'amznfsx.example.internal' };
@@ -186,6 +215,10 @@ beforeEach(() => {
   mockState.pendingDeletion = 0;
   mockState.createFailure = null;
   mockState.createdArn = null;
+  mockState.workstations = [];
+  mockState.instanceState = 'running';
+  mockState.ssmPing = 'Online';
+  process.env.FSX_SHARE_ACCOUNT_SECRET_ARN = SHARE_SECRET_ARN; // pragma: allowlist secret
   mockState.storage = { 'st-win': FSX_WINDOWS, 'st-ontap': FSX_ONTAP };
   // Run retry back-offs at once and record their lengths.
   jest.spyOn(global, 'setTimeout').mockImplementation(((fn: () => void, ms?: number) => {
@@ -247,7 +280,7 @@ describe('standalone workstation with FSx for Windows', () => {
     expect(create.Name).toBe(`/MediaResourceManager/Workstation/${INSTANCE_ID}/SmbMount`);
     expect(create.SecretString).toBe('{}');
     const value = JSON.parse(calls('PutSecretValue')[0].input.SecretString);
-    expect(value).toEqual({ version: 1, mounts: { 'st-win': { username: 'example.internal\\svc-mrm', password: AD_PASSWORD } } });
+    expect(value).toEqual({ version: 1, mounts: { 'st-win': { username: 'example.internal\\MRM-FsxShare', password: SHARE_PASSWORD } } });
   });
 
   test('the resource policy pins reads to this instance and the workstation roles', async () => {
@@ -625,5 +658,136 @@ describe('workstation-manager delete', () => {
     const body = src.slice(src.indexOf('async function deleteWorkstation'), src.indexOf('async function startWorkstation'));
     expect(body).toMatch(/action: 'removeInstance', instanceId/);
     expect(body.indexOf('removeInstance')).toBeLessThan(body.indexOf('DeleteCommand'));
+  });
+});
+describe('FSx share account on standalone workstations', () => {
+  const AD_USERNAMES = ['svc-mrm', 'ResourceAdmin', 'Admin', 'RM_AdConnectorUser'];
+  const secretValue = () => JSON.parse(calls('PutSecretValue')[0].input.SecretString);
+
+  test('the mount secret holds only the share account; no AD service account is read or written', async () => {
+    mockState.workstation = workstation(false, ['st-win', 'st-ontap']);
+    await handler({ action: 'updateInstance', instanceId: INSTANCE_ID });
+    const reads = calls('GetSecretValue').map((c) => c.input.SecretId);
+    expect(reads).toContain(SHARE_SECRET_ARN);
+    expect(reads).not.toContain('ad-secret');
+    expect(reads.some((id: string) => /ResourceAdmin|AdConnector|DefaultAdmin/.test(id))).toBe(false);
+    expect(calls('GetParameter').map((c) => c.input.Name)).not.toContain('/MediaResourceManager/Identity/AdServiceAccountSecretArn');
+    const raw = calls('PutSecretValue')[0].input.SecretString as string;
+    expect(raw).not.toContain(AD_PASSWORD);
+    for (const name of AD_USERNAMES) expect(raw).not.toContain(name);
+    expect(secretValue().mounts['st-win']).toEqual({ username: 'example.internal\\MRM-FsxShare', password: SHARE_PASSWORD });
+  });
+
+  test('with no share account configured, FSx for Windows is not mounted and nothing falls back to the service account', async () => {
+    delete process.env.FSX_SHARE_ACCOUNT_SECRET_ARN;
+    mockState.workstation = workstation(false, ['st-win', 'st-ontap']);
+    await handler({ action: 'updateInstance', instanceId: INSTANCE_ID });
+    expect(calls('GetSecretValue').map((c) => c.input.SecretId)).not.toContain('ad-secret');
+    expect(Object.keys(secretValue().mounts)).toEqual(['st-ontap']);
+    const script = sentScript();
+    expect(script).toContain('no FSx share account is configured for standalone workstations');
+    expect(logged.some((l) => l.includes('No FSx share account is configured'))).toBe(true);
+  });
+
+  test('with no share account and only FSx for Windows, the old secret is deleted', async () => {
+    delete process.env.FSX_SHARE_ACCOUNT_SECRET_ARN;
+    mockState.workstation = workstation(false, ['st-win']);
+    mockState.secretExists = true;
+    await handler({ action: 'updateInstance', instanceId: INSTANCE_ID });
+    expect(calls('PutSecretValue')).toHaveLength(0);
+    expect(calls('DeleteSecret')).toHaveLength(1);
+  });
+});
+
+describe('re-sync of SMB mount secrets on upgrade', () => {
+  const STOPPED_ID = 'i-0fedcba9876543210';
+  const LINUX_ID = 'i-0aaaaaaaaaaaaaaa1';
+
+  beforeEach(() => {
+    mockState.workstations = [
+      { ...workstation(false, ['st-win']) },
+      { ...workstation(false, ['st-win']), instanceId: STOPPED_ID },
+      { instanceId: LINUX_ID, platform: 'linux', storageConfig: { 'st-ontap': { autoMount: true } } },
+      { instanceId: 'i-0bbbbbbbbbbbbbbb2', platform: 'windows', joinDomain: false },
+    ];
+  });
+
+  test('the custom resource rewrites each Windows workstation secret with the share account', async () => {
+    const result = await handler({ RequestType: 'Update', ResourceProperties: { Version: '1' } });
+    expect(result).toEqual({ PhysicalResourceId: 'smb-mount-secret-resync' });
+    const written = calls('PutSecretValue').map((c) => c.input.SecretString as string);
+    expect(written).toHaveLength(2);
+    for (const value of written) {
+      expect(value).not.toContain(AD_PASSWORD);
+      expect(JSON.parse(value).mounts['st-win'].username).toBe('example.internal\\MRM-FsxShare');
+    }
+    // The Linux workstation and the one with no storage are left alone.
+    expect(calls('CreateSecret').map((c) => c.input.Name).join(' ')).not.toContain(LINUX_ID);
+  });
+
+  test('a stopped workstation still gets its new secret, and the deploy does not fail', async () => {
+    mockState.instanceState = 'stopped';
+    const result = await handler({ action: 'resyncMountSecrets' });
+    expect(result.summary).toEqual({ 'secret-only': 2 });
+    expect(calls('PutSecretValue')).toHaveLength(2);
+    expect(calls('SendCommand')).toHaveLength(0);
+    await expect(handler({ RequestType: 'Create', ResourceProperties: {} })).resolves.toEqual({ PhysicalResourceId: 'smb-mount-secret-resync' });
+  });
+
+  test('Delete does nothing', async () => {
+    await handler({ RequestType: 'Delete', ResourceProperties: {} });
+    expect(mockCalls).toHaveLength(0);
+  });
+});
+
+describe('logon script for workstations stopped during the re-sync', () => {
+  const STOPPED_ID = 'i-0fedcba9876543210';
+  const updates = (pattern: RegExp) => calls('Update').filter((c) => pattern.test(c.input.UpdateExpression));
+
+  test('the re-sync marks a stopped workstation so it gets the script at its next start', async () => {
+    mockState.workstations = [{ ...workstation(false, ['st-win']), instanceId: STOPPED_ID }];
+    mockState.instanceState = 'stopped';
+    await handler({ action: 'resyncMountSecrets' });
+    const marks = updates(/SET smbScriptPending = :pending/);
+    expect(marks).toHaveLength(1);
+    expect(marks[0].input.Key).toEqual({ instanceId: STOPPED_ID });
+    expect(marks[0].input.ExpressionAttributeValues).toEqual({ ':pending': true });
+  });
+
+  test('a running workstation is not marked', async () => {
+    mockState.workstations = [{ ...workstation(false, ['st-win']) }];
+    await handler({ action: 'resyncMountSecrets' });
+    expect(updates(/smbScriptPending/)).toHaveLength(0);
+    expect(calls('SendCommand')).toHaveLength(1);
+  });
+
+  test('refreshPending sends the current script once SSM is online, then clears the flag', async () => {
+    mockState.workstations = [{ ...workstation(false, ['st-win']), smbScriptPending: true }];
+    await handler({ action: 'refreshPending', instanceId: INSTANCE_ID });
+    const script = sentScript();
+    expect(script).toContain('$secretArn = ');
+    expectNoPassword(script);
+    const clears = updates(/REMOVE smbScriptPending/);
+    expect(clears).toHaveLength(1);
+    expect(clears[0].input.ConditionExpression).toBe('attribute_exists(smbScriptPending)');
+  });
+
+  test('refreshPending does nothing when no script is pending', async () => {
+    mockState.workstations = [{ ...workstation(false, ['st-win']) }];
+    const result = await handler({ action: 'refreshPending', instanceId: INSTANCE_ID });
+    expect(result.skipped).toBe(true);
+    expect(calls('SendCommand')).toHaveLength(0);
+    expect(calls('PutSecretValue')).toHaveLength(0);
+  });
+
+  test('refreshPending waits for the SSM agent and fails (for a retry) if it never comes online; the flag stays', async () => {
+    mockState.workstations = [{ ...workstation(false, ['st-win']), smbScriptPending: true }];
+    mockState.ssmPing = 'ConnectionLost';
+    let now = 0;
+    jest.spyOn(Date, 'now').mockImplementation(() => (now += 60 * 1000));
+    await expect(handler({ action: 'refreshPending', instanceId: INSTANCE_ID })).rejects.toThrow('is not online yet');
+    expect(calls('SendCommand')).toHaveLength(0);
+    expect(updates(/REMOVE smbScriptPending/)).toHaveLength(0);
+    expect(calls('DescribeInstanceInformation').length).toBeGreaterThan(1);
   });
 });

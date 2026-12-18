@@ -13,12 +13,14 @@ const { DynamoDBDocumentClient, GetCommand } = require('@aws-sdk/lib-dynamodb');
 const { SSMClient, SendCommandCommand, GetCommandInvocationCommand } = require('@aws-sdk/client-ssm');
 const { EC2Client, DescribeInstancesCommand } = require('@aws-sdk/client-ec2');
 const { FSxClient, DescribeStorageVirtualMachinesCommand } = require('@aws-sdk/client-fsx');
+const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { requireAdmin } = require('../shared/authz');
 const { requestSummary } = require('../shared/log-redact');
 
 // DynamoDB client for primary region (workstation table is in primary region)
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
+const lambdaClient = new LambdaClient({ region: process.env.AWS_REGION });
 
 // Cache for regional clients
 const ec2Clients = {};
@@ -101,6 +103,9 @@ exports.handler = async (event) => {
                 result = await checkMountStatus(instanceId, storageId);
                 break;
             case 'updateInstance':
+                // The volume's export rule must list this workstation before
+                // the mount runs, so apply the rules first and wait.
+                await syncOntapAccess(instanceId);
                 result = await updateInstanceMounts(instanceId);
                 break;
             default:
@@ -126,6 +131,26 @@ exports.handler = async (event) => {
         };
     }
 };
+
+/**
+ * Apply the FSx for ONTAP access rules (NFS export rules for the attached
+ * workstations) and wait for them. A failure is logged; the mount then runs
+ * and fails visibly if the rule is missing.
+ */
+async function syncOntapAccess(instanceId) {
+    if (!process.env.ONTAP_ACCESS_SYNC_FUNCTION) return;
+    try {
+        const response = await lambdaClient.send(new InvokeCommand({
+            FunctionName: process.env.ONTAP_ACCESS_SYNC_FUNCTION,
+            InvocationType: 'RequestResponse',
+            Payload: JSON.stringify({ action: 'syncAccess' }),
+        }));
+        const result = response.Payload ? JSON.parse(Buffer.from(response.Payload).toString()) : null;
+        console.log(`ONTAP access rules applied before mounting on ${instanceId}: ${result?.success ? 'ok' : 'with errors'}`);
+    } catch (error) {
+        console.error(`Could not apply the ONTAP access rules before mounting on ${instanceId}:`, error.name, error.message);
+    }
+}
 
 /**
  * Update all NFS mounts for an instance based on its storageConfig

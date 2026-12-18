@@ -160,6 +160,11 @@
     "Description": "Required when AdMode=connector. Full ARN of a Secrets Manager secret in the same account and region as MRM. The secret must contain JSON of the form {\"username\": \"...\", \"password\": \"...\"} for the AD Connector service account the customer created inside their own AD."
   },
   {
+    "ParameterKey": "AdFsxShareAccountSecretArn",
+    "ParameterValue": "",
+    "Description": "Optional, AdMode=connector only. Full ARN of a Secrets Manager secret ({\"username\": \"...\", \"password\": \"...\"}) for a domain user with access to the FSx for Windows shares only, not an administrator. Standalone Windows workstations mount FSx for Windows storage with it; without it they don't mount FSx for Windows storage. AdMode=managed creates this user (MRM-FsxShare)."
+  },
+  {
     "ParameterKey": "AdConnectorSize",
     "ParameterValue": "",
     "Description": "Optional (AdMode=connector only). 'Small' (default) supports up to 500 users; 'Large' supports up to 5,000 users. Leave empty for 'Small'."

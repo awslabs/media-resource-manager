@@ -112,6 +112,12 @@ const useCognitoAuth = getContextOrParameter('useCognitoAuth') !== 'false';
 //   AdServiceAccountSecretArn — ARN of {username, password} secret in
 //                               Secrets Manager for the AD Connector service
 //                               account (customer creates this in advance)
+// Optional in connector mode:
+//   AdFsxShareAccountSecretArn — ARN of {username, password} secret for a
+//                               domain user with access only to the FSx for
+//                               Windows shares. Standalone Windows
+//                               workstations mount FSx for Windows with it;
+//                               without it they don't mount FSx for Windows.
 const adModeRaw = (getContextOrParameter('adMode') || 'managed').toLowerCase();
 if (adModeRaw !== 'managed' && adModeRaw !== 'connector') {
   throw new Error(
@@ -125,6 +131,7 @@ let adConnectorConfig: {
   domainName: string;
   dnsServerIps: string[];
   serviceAccountSecretArn: string;
+  fsxShareAccountSecretArn?: string;
   size?: 'Small' | 'Large';
   netbiosName?: string;
   description?: string;
@@ -167,6 +174,8 @@ if (adMode === 'connector') {
     domainName: domainName!,
     dnsServerIps,
     serviceAccountSecretArn: serviceAccountSecretArn!,
+    // Optional: a domain user with access only to the FSx for Windows shares.
+    fsxShareAccountSecretArn: getContextOrParameter('adFsxShareAccountSecretArn'),
     size,
     netbiosName: getContextOrParameter('adNetbiosName'),
     description: getContextOrParameter('adConnectorDescription'),
@@ -247,6 +256,7 @@ const dcvStack = new DcvInfrastructureStack(app, `${naming.acronym}-Dcv-Infrastr
   pascalCaseName: naming.pascalCase,
   acronym: naming.acronym,
   workstationTableName: infrastructureStack.database.workstationTable.tableName,
+  storageTableName: infrastructureStack.database.storageTable.tableName,
   dcvCertificateArn: getContextOrParameter('dcvCertificateArn'),
   dcvDomainName: getContextOrParameter('dcvDomainName'),
   dcvCertificateContent,
@@ -505,8 +515,10 @@ const apiStack = new ApiStack(app, `${naming.acronym}-Api`, {
   enableBedrockFeatures,
   // In AdMode=managed this resolves to the MRM-provisioned ResourceAdmin
   // secret; in AdMode=connector it resolves to the customer-supplied secret.
-  // The FSx SMB mount manager Lambda needs GetSecretValue on this ARN.
   adServiceAccountSecretArn: infrastructureStack.identity.serviceAccountSecretArn,
+  // The FSx SMB mount manager reads only this account (FSx for Windows on
+  // standalone workstations).
+  fsxShareAccountSecretArn: infrastructureStack.identity.fsxShareAccountSecretArn,
 });
 apiStack.addDependency(workstationStartStack);
 apiStack.addDependency(linuxWorkstationCreationStack);

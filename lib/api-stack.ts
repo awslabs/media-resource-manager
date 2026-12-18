@@ -22,6 +22,7 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as stepfunctions from 'aws-cdk-lib/aws-stepfunctions';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import { StorageStack } from './storage-stack';
 import { DataSyncStack } from './datasync-stack';
@@ -71,10 +72,16 @@ export interface ApiStackProps extends cdk.StackProps {
    * ARN of the AD service-account secret. Populated by `IdentityConstruct`
    * from `/${pascalCaseName}/Identity/AdServiceAccountSecretArn` — MRM-managed
    * ResourceAdmin secret in `AdMode=managed`, customer-supplied secret ARN
-   * in `AdMode=connector`. The FSx SMB mount manager Lambda needs to read
-   * this secret when mounting FSx to a non-domain-joined workstation.
+   * in `AdMode=connector`.
    */
   adServiceAccountSecretArn: string;
+  /**
+   * ARN of the FSx share account secret (`IdentityConstruct`
+   * `fsxShareAccountSecretArn`): MRM-managed in `AdMode=managed`, optional
+   * and customer-supplied in `AdMode=connector`. The FSx SMB mount manager
+   * writes only this account to standalone workstations' mount secrets.
+   */
+  fsxShareAccountSecretArn?: string;
 }
 
 export class ApiStack extends cdk.Stack {
@@ -724,6 +731,9 @@ export class ApiStack extends cdk.Stack {
         // Join Domain default the console uses when it creates a Windows
         // workstation; used for records that predate the joinDomain field.
         DEFAULT_WINDOWS_JOIN_DOMAIN: props.useCognitoAuth === false ? 'true' : 'false',
+        // Standalone workstations mount FSx for Windows with this account
+        // only; empty means they don't mount FSx for Windows storage.
+        FSX_SHARE_ACCOUNT_SECRET_ARN: props.fsxShareAccountSecretArn || '', // pragma: allowlist secret
       }
     });
 
@@ -753,22 +763,16 @@ export class ApiStack extends cdk.Stack {
       resources: ['*'],
     }));
 
-    // Grant access to Secrets Manager for AD credentials (for non-domain-joined
-    // workstations) and ONTAP credentials for FSxN storage (which may be in
-    // regional hubs).
-    //
-    // The `/Identity/*` wildcard covers MRM's ResourceAdmin secret in
-    // AdMode=managed. The explicit `adServiceAccountSecretArn` covers the
-    // customer-supplied secret in AdMode=connector, which lives at an arbitrary
-    // path outside the /Identity namespace.
+    // Grant access to Secrets Manager for the FSx share account (FSx for
+    // Windows on standalone workstations) and ONTAP credentials for FSxN
+    // storage (which may be in regional hubs). The AD service account is not
+    // granted: it never goes to a workstation.
     fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['secretsmanager:GetSecretValue'],
       resources: [
-        // AD credentials in primary region (managed-mode ResourceAdmin secret)
-        `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Identity/*`,
-        // AD service-account secret (mode-agnostic; customer-supplied in connector mode)
-        props.adServiceAccountSecretArn,
+        // FSx share account (MRM-managed or customer-supplied)
+        ...(props.fsxShareAccountSecretArn ? [props.fsxShareAccountSecretArn] : []),
         // Storage credentials in primary region
         `arn:aws:secretsmanager:${this.region}:${this.account}:secret:/${props.pascalCaseName}/Storage/*`,
         // Storage credentials in any region (for regional FSxN storage)
@@ -796,22 +800,23 @@ export class ApiStack extends cdk.Stack {
     }));
     fsxSmbMountManagerFunction.addEnvironment('ACRONYM', props.acronym);
 
-    // Grant the mode-agnostic SSM pointer to the service-account secret ARN.
-    // The Lambda reads this to resolve the actual secret ARN at runtime.
-    fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
-      effect: iam.Effect.ALLOW,
-      actions: ['ssm:GetParameter'],
-      resources: [
-        `arn:aws:ssm:${this.region}:${this.account}:parameter/${props.pascalCaseName}/Identity/AdServiceAccountSecretArn`,
-      ],
-    }));
-
     // Grant FSx permissions for describing SVMs (needed for FSxN mount)
     fsxSmbMountManagerFunction.addToRolePolicy(new iam.PolicyStatement({
       effect: iam.Effect.ALLOW,
       actions: ['fsx:DescribeStorageVirtualMachines'],
       resources: ['*'],
     }));
+
+    // Rewrites every Windows workstation's SMB mount secret on deploy.
+    // Change Version to re-sync them again on a later deploy.
+    const smbMountSecretResyncProvider = new cr.Provider(this, 'SmbMountSecretResyncProvider', {
+      onEventHandler: fsxSmbMountManagerFunction,
+    });
+    new cdk.CustomResource(this, 'SmbMountSecretResync', {
+      serviceToken: smbMountSecretResyncProvider.serviceToken,
+      // '2': also marks stopped workstations so they get the logon script at start.
+      properties: { Version: '2' },
+    });
 
     // Workstation Management Lambda function
     const workstationManagerFunction = new lambda.Function(this, 'WorkstationManagerFunction', {
@@ -836,6 +841,10 @@ export class ApiStack extends cdk.Stack {
         ),
         AMI_TABLE_NAME: props.amiTable.tableName,
         REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
+        // Defined in DcvInfrastructureStack (addWorkstationS3Access)
+        WORKSTATION_S3_ACCESS_FUNCTION: `${props.acronym.toLowerCase()}-workstation-s3-access`,
+        // Defined in StorageStack; rewrites the FSx for ONTAP NFS export rules
+        ONTAP_ACCESS_SYNC_FUNCTION: `${props.acronym.toLowerCase()}-configure-ontap-cifs`,
       },
       role: lambdaRole,
       timeout: cdk.Duration.minutes(5),
@@ -848,6 +857,16 @@ export class ApiStack extends cdk.Stack {
       effect: iam.Effect.ALLOW,
       actions: ['lambda:InvokeFunction'],
       resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-nfs-mount-manager`],
+    }));
+    workstationManagerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-workstation-s3-access`],
+    }));
+    workstationManagerFunction.addToRolePolicy(new iam.PolicyStatement({
+      effect: iam.Effect.ALLOW,
+      actions: ['lambda:InvokeFunction'],
+      resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${props.acronym.toLowerCase()}-configure-ontap-cifs`],
     }));
 
     // ─── Volume Manager — Lambda durable function ─────────────────────────────

@@ -1178,6 +1178,9 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
         return;
       }
 
+      // Mount requests that the API refused (for example a full S3 access grant)
+      const mountErrors: string[] = [];
+
       // Update each selected workstation
       for (const workstation of selectedWorkstations) {
         const existingConfig = workstation.storageConfig || {};
@@ -1246,7 +1249,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
             if (storageDetails?.type === 'mountpoint-s3' && platform === 'linux') {
               if (isEnabled && !wasEnabled) {
                 try {
-                  await apiCall('storage/mount', {
+                  const mountResponse = await apiCall('storage/mount', {
                     method: 'POST',
                     headers: {
                       Authorization: `Bearer ${token}`,
@@ -1258,6 +1261,12 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
                       storageId: assignment.storageId,
                     }),
                   });
+                  if (!mountResponse.ok) {
+                    const detail = await mountResponse.json().catch(() => ({}));
+                    mountErrors.push(
+                      `${storageDetails.name || assignment.storageId} on ${workstation.workstationName || workstation.instanceId}: ${detail.error || `HTTP ${mountResponse.status}`}`
+                    );
+                  }
                 } catch (mountError) {
                   console.error(`Failed to mount S3 storage ${assignment.storageId}:`, mountError);
                 }
@@ -1287,10 +1296,17 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
       setShowAddStorageModal(false);
       setStorageAssignments([]);
       await fetchData();
-      setAlert({
-        type: 'success',
-        message: `Storage configuration updated for ${selectedWorkstations.length} workstation(s).`,
-      });
+      setAlert(
+        mountErrors.length > 0
+          ? {
+              type: 'error',
+              message: `Storage configuration saved, but ${mountErrors.length} S3 mount(s) failed: ${mountErrors.join('; ')}`,
+            }
+          : {
+              type: 'success',
+              message: `Storage configuration updated for ${selectedWorkstations.length} workstation(s).`,
+            }
+      );
     } catch (error) {
       console.error('Error saving storage config:', error);
       setAlert({ type: 'error', message: 'Failed to save storage configuration' });

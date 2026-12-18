@@ -223,6 +223,22 @@ async function deleteMountSecret(instanceId) {
 }
 
 exports.handler = async (event) => {
+    if (event.RequestType) {
+        // Custom resource (each deploy that changes its Version): rewrite every
+        // Windows workstation's SMB mount secret from the current rules. A
+        // failure is logged and does not fail the deploy.
+        console.log(`Custom resource ${event.RequestType}`);
+        if (event.RequestType !== 'Delete') {
+            try {
+                const result = await resyncMountSecrets();
+                console.log('SMB mount secret re-sync:', JSON.stringify(result.summary));
+            } catch (error) {
+                console.error('SMB mount secret re-sync failed:', error.name, error.message);
+            }
+        }
+        return { PhysicalResourceId: 'smb-mount-secret-resync' };
+    }
+
     console.log('FSx Mount Manager Event:', JSON.stringify(redactForLog(event), null, 2));
 
     // SECURITY: not currently exposed via API Gateway; gate on admin only
@@ -249,6 +265,11 @@ exports.handler = async (event) => {
                 return await updateStorageMountScripts(storageId);
             case 'updateAll':
                 return await updateAllMountScripts();
+            case 'resyncMountSecrets':
+                return await resyncMountSecrets();
+            case 'refreshPending':
+                assertInstanceId(instanceId);
+                return await refreshPendingScript(instanceId);
             default:
                 throw new Error(`Unknown action: ${action}`);
         }
@@ -363,6 +384,8 @@ async function updateInstanceMountScript(instanceId, attempt = 0) {
         }
         throw error;
     }
+    // The script was sent: nothing is pending for the next start any more.
+    if (workstation.smbScriptPending === true) await clearScriptPending(instanceId);
     
     return {
         success: true,
@@ -438,6 +461,119 @@ async function updateAllMountScripts() {
         message: `Updated mount scripts for ${instances.length} instances`,
         results
     };
+}
+
+/** Mark a workstation whose logon script must be sent at its next start. */
+async function setScriptPending(instanceId) {
+    try {
+        await dynamodb.send(new UpdateCommand({
+            TableName: WORKSTATION_TABLE_NAME,
+            Key: { instanceId },
+            UpdateExpression: 'SET smbScriptPending = :pending',
+            ConditionExpression: 'attribute_exists(instanceId)',
+            ExpressionAttributeValues: { ':pending': true },
+        }));
+        console.log(`Logon script for ${instanceId} will be sent at its next start`);
+    } catch (error) {
+        console.warn(`Could not mark the logon script of ${instanceId} as pending:`, error.name, error.message);
+    }
+}
+
+async function clearScriptPending(instanceId) {
+    try {
+        await dynamodb.send(new UpdateCommand({
+            TableName: WORKSTATION_TABLE_NAME,
+            Key: { instanceId },
+            UpdateExpression: 'REMOVE smbScriptPending',
+            ConditionExpression: 'attribute_exists(smbScriptPending)',
+        }));
+        console.log(`Pending logon script sent to ${instanceId}`);
+    } catch (error) {
+        if (error.name !== 'ConditionalCheckFailedException') {
+            console.warn(`Could not clear the pending logon script flag of ${instanceId}:`, error.name, error.message);
+        }
+    }
+}
+
+// The SSM agent registers a short while after the instance reaches running.
+const SSM_ONLINE_WAIT_MS = 5 * 60 * 1000;
+const SSM_ONLINE_POLL_MS = 10 * 1000;
+
+async function waitForSsmOnline(instanceId, region) {
+    const deadline = Date.now() + SSM_ONLINE_WAIT_MS;
+    for (;;) {
+        try {
+            const info = await getSSMClient(region).send(new DescribeInstanceInformationCommand({
+                Filters: [{ Key: 'InstanceIds', Values: [instanceId] }]
+            }));
+            if (info.InstanceInformationList?.[0]?.PingStatus === 'Online') return true;
+        } catch (error) {
+            console.warn(`SSM status check for ${instanceId} failed:`, error.name, error.message);
+        }
+        if (Date.now() >= deadline) return false;
+        await sleep(SSM_ONLINE_POLL_MS);
+    }
+}
+
+/**
+ * Started workstation whose logon script was not sent during a re-sync
+ * (it was stopped): send the current script once the SSM agent is online.
+ */
+async function refreshPendingScript(instanceId) {
+    const { Item: workstation } = await dynamodb.send(new GetCommand({ TableName: WORKSTATION_TABLE_NAME, Key: { instanceId } }));
+    if (!workstation || workstation.smbScriptPending !== true) {
+        return { success: true, instanceId, skipped: true, message: 'No pending logon script' };
+    }
+    const region = workstation.region || process.env.AWS_REGION;
+    if (!await waitForSsmOnline(instanceId, region)) {
+        // Thrown so the asynchronous invocation is retried; the flag stays set.
+        throw new Error(`SSM agent on ${instanceId} is not online yet`);
+    }
+    return updateInstanceMountScript(instanceId);
+}
+
+/**
+ * Rewrite the SMB mount secret of every Windows workstation that has storage
+ * attached, from the current rules (run on upgrade). The secret is written
+ * before the script is sent, so a stopped workstation still gets its new
+ * secret; the script send itself fails for it and is reported as skipped.
+ */
+async function resyncMountSecrets() {
+    const workstations = [];
+    let ExclusiveStartKey;
+    do {
+        const page = await dynamodb.send(new ScanCommand({
+            TableName: WORKSTATION_TABLE_NAME,
+            ProjectionExpression: '#id, #platform, #storage',
+            ExpressionAttributeNames: { '#id': 'instanceId', '#platform': 'platform', '#storage': 'storageConfig' },
+            ExclusiveStartKey,
+        }));
+        workstations.push(...(page.Items || []));
+        ExclusiveStartKey = page.LastEvaluatedKey;
+    } while (ExclusiveStartKey);
+
+    const results = [];
+    for (const ws of workstations) {
+        const platform = ws.platform?.toLowerCase() || 'windows';
+        if (platform !== 'windows' || !ws.storageConfig || Object.keys(ws.storageConfig).length === 0) continue;
+        if (!INSTANCE_ID_PATTERN.test(ws.instanceId || '')) continue;
+        try {
+            await updateInstanceMountScript(ws.instanceId);
+            results.push({ instanceId: ws.instanceId, status: 'updated' });
+        } catch (error) {
+            const notRunning = /is not running/.test(error.message || '');
+            results.push({ instanceId: ws.instanceId, status: notRunning ? 'secret-only' : 'failed', error: notRunning ? undefined : error.name });
+            if (notRunning) {
+                // The script is sent when the workstation next reaches running
+                // (ec2-state-handler invokes refreshPending).
+                await setScriptPending(ws.instanceId);
+            } else {
+                console.error(`Re-sync failed for ${ws.instanceId}:`, error.name, error.message);
+            }
+        }
+    }
+    const summary = results.reduce((acc, r) => ({ ...acc, [r.status]: (acc[r.status] || 0) + 1 }), {});
+    return { success: true, summary, results };
 }
 
 async function getStorageForInstance(instanceId, workstation, isDomainJoined, workstationRegion) {
@@ -529,38 +665,27 @@ async function getStorageForInstance(instanceId, workstation, isDomainJoined, wo
     const fsxOntapStorages = storageConfigs.filter(s => s.type === 'fsx-ontap');
     
     if (!isDomainJoined && hasFsxWindows) {
-        try {
-            // Get domain name from SSM parameter (in primary region)
-            const domainParam = await ssmPrimary.send(new GetParameterCommand({
-                Name: `/${PASCAL_CASE_NAME}/Identity/ActiveDirectoryDomainName`
-            }));
-            domainName = domainParam.Parameter.Value;
-
-            // Resolve the AD service-account secret via the mode-agnostic SSM
-            // parameter populated by IdentityConstruct. In managed mode this
-            // points at the MRM-created ResourceAdmin secret; in connector mode
-            // it points at the customer-supplied secret ARN. Fall back to the
-            // legacy well-known name for backward compat with deployments that
-            // predate PR 3.
-            let adSecretId;
+        // Standalone workstations mount FSx for Windows with the FSx share
+        // account only: a domain user that is not an administrator. The AD
+        // service account is never written to a workstation.
+        const shareSecretArn = process.env.FSX_SHARE_ACCOUNT_SECRET_ARN;
+        if (!shareSecretArn) {
+            console.warn(`No FSx share account is configured; ${instanceId} does not mount FSx for Windows storage (standalone workstation)`);
+        } else {
             try {
-                const arnParam = await ssmPrimary.send(new GetParameterCommand({
-                    Name: `/${PASCAL_CASE_NAME}/Identity/AdServiceAccountSecretArn`
+                const domainParam = await ssmPrimary.send(new GetParameterCommand({
+                    Name: `/${PASCAL_CASE_NAME}/Identity/ActiveDirectoryDomainName`
                 }));
-                adSecretId = arnParam.Parameter.Value;
-            } catch (ssmErr) {
-                console.warn(`AdServiceAccountSecretArn SSM param not found (${ssmErr.name}), using legacy secret name`);
-                adSecretId = `/${PASCAL_CASE_NAME}/Identity/ResourceAdminActiveDirectoryLoginCredentials`;
+                domainName = domainParam.Parameter.Value;
+                const secretResponse = await secretsManager.send(new GetSecretValueCommand({
+                    SecretId: shareSecretArn
+                }));
+                credentials = JSON.parse(secretResponse.SecretString);
+                console.log(`Retrieved the FSx share account for standalone workstation ${instanceId}: ${credentials.username}@${domainName}`);
+            } catch (error) {
+                credentials = null;
+                console.error('Failed to retrieve the FSx share account:', error.name, error.message);
             }
-
-            const secretResponse = await secretsManager.send(new GetSecretValueCommand({
-                SecretId: adSecretId
-            }));
-            credentials = JSON.parse(secretResponse.SecretString);
-
-            console.log(`Retrieved AD credentials for non-domain workstation: ${credentials.username}@${domainName}`);
-        } catch (error) {
-            console.error('Failed to retrieve AD credentials for non-domain workstation:', error.name, error.message);
         }
     }
     
@@ -1067,9 +1192,9 @@ function generateStandaloneMountCommand(storage, driveLetter, fsxDnsName, shareN
     if (!hasMountCredential) {
         return `
 # Mount ${storage.name} to ${driveLetter}: (Standalone - CREDENTIALS NOT AVAILABLE)
-Write-Warning "Cannot mount ${storage.name} - AD credentials not configured for standalone workstation"
+Write-Warning "Cannot mount ${storage.name} - no FSx share account is configured for standalone workstations"
 $mountErrors++
-Add-Content -Path $logFile -Value "[$(Get-LogTime)] ERROR: Cannot mount ${storage.name} - AD credentials not available for standalone workstation"`;
+Add-Content -Path $logFile -Value "[$(Get-LogTime)] ERROR: Cannot mount ${storage.name} - no FSx share account is configured for standalone workstations"`;
     }
     return generateCredentialMountCommand(storage, driveLetter, `\\\\${fsxDnsName}\\${shareName}`,
         'Standalone - credentials from the workstation SMB mount secret', '');
