@@ -219,19 +219,18 @@ done
 
 echo -e "${YELLOW}📋 Supported providers: $SUPPORTED_PROVIDERS${NC}"
 
-# Update User Pool Client to support Identity Center provider
-# IMPORTANT: Must include --explicit-auth-flows to preserve local user login capability
+# Update User Pool Client to support Identity Center provider.
+# UpdateUserPoolClient replaces every setting, so the current settings (auth
+# flows, token validity, write attributes) are carried through.
 echo -e "${YELLOW}🔧 Updating User Pool Client to support $PROVIDER_NAME provider...${NC}"
-aws cognito-idp update-user-pool-client \
+CLIENT_CONFIG=$(aws cognito-idp describe-user-pool-client \
   --user-pool-id "$USER_POOL_ID" \
   --client-id "$USER_POOL_CLIENT_ID" \
-  --explicit-auth-flows ALLOW_USER_PASSWORD_AUTH ALLOW_REFRESH_TOKEN_AUTH ALLOW_USER_SRP_AUTH \
-  --supported-identity-providers $SUPPORTED_PROVIDERS \
-  --allowed-o-auth-flows-user-pool-client \
-  --allowed-o-auth-flows "code" \
-  --allowed-o-auth-scopes "email" "openid" "profile" \
-  --callback-urls "http://localhost:3000/" "$FRONTEND_URL" \
-  --logout-urls "http://localhost:3000/" "$FRONTEND_URL"
+  --query "UserPoolClient" --output json)
+CLIENT_UPDATE=$(echo "$CLIENT_CONFIG" | node "$(dirname "$0")/user-pool-client-update.js" \
+  --providers "$SUPPORTED_PROVIDERS" \
+  --urls "http://localhost:3000/ $FRONTEND_URL")
+aws cognito-idp update-user-pool-client --cli-input-json "$CLIENT_UPDATE" > /dev/null
 
 echo -e "${GREEN}✅ User Pool Client updated to support $PROVIDER_NAME provider${NC}"
 

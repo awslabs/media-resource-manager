@@ -9,6 +9,15 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as kms from 'aws-cdk-lib/aws-kms';
 import { Construct } from 'constructs';
 
+/**
+ * The user attributes users may change themselves through the app client
+ * (its WriteAttributes). Every function that updates the app client sets
+ * WriteAttributes to this list: preserve-saml-providers and cors-updater
+ * (ENFORCED_WRITE_ATTRIBUTES), and scripts/user-pool-client-update.js for
+ * the SAML setup scripts.
+ */
+export const CLIENT_WRITE_ATTRIBUTES = ['email', 'family_name', 'given_name'];
+
 export interface AuthConstructProps {
   pascalCaseName: string;
   acronym: string;
@@ -223,6 +232,11 @@ export class AuthConstruct extends Construct {
         familyName: { required: true, mutable: true },
       },
       customAttributes,
+      // A changed email takes effect only after the user confirms the code
+      // sent to the new address; until then the verified one stays in the
+      // tokens. Native users are known by their email (jwt-authorizer). An
+      // in-place pool update (UserAttributeUpdateSettings).
+      keepOriginal: { email: true },
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       userInvitation: {
         emailSubject: `You're invited to ${displayName}`,
@@ -397,7 +411,7 @@ export class AuthConstruct extends Construct {
         // prior drift caused by earlier full-replace UpdateUserPoolClient
         // calls. Must stay in sync with the writeAttributes: field on the
         // UserPoolClient construct above.
-        ENFORCED_WRITE_ATTRIBUTES: 'email,family_name,given_name',
+        ENFORCED_WRITE_ATTRIBUTES: CLIENT_WRITE_ATTRIBUTES.join(','),
       },
     });
 

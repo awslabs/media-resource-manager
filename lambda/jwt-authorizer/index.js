@@ -159,6 +159,33 @@ function isAdminUser(cognitoData) {
     );
 }
 
+// ─── Federated and native Cognito users ───────────────────────────────────────
+
+// A federated sign-in (SAML or OIDC) carries an identities claim that Cognito
+// sets and users cannot write; native users have none. A native user linked to
+// an IdP also gets the claim, but keeps the native username (their sub), so
+// they stay native here, as before.
+function isFederatedToken(claims) {
+    let identities = claims.identities;
+    if (typeof identities === 'string') {
+        try {
+            identities = JSON.parse(identities);
+        } catch (e) {
+            return false;
+        }
+    }
+    const username = claims['cognito:username'];
+    return Array.isArray(identities) && identities.length > 0 &&
+        typeof username === 'string' && username !== '' && username !== claims.sub;
+}
+
+// Native users are known by their email, so only a verified one is accepted.
+// ID tokens carry email_verified as a boolean; accept the string form too.
+function isEmailVerified(claims) {
+    return typeof claims.email === 'string' && claims.email !== '' &&
+        (claims.email_verified === true || claims.email_verified === 'true');
+}
+
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 // Route the token to the correct verifier by inspecting an unverified claim.
@@ -207,9 +234,12 @@ exports.handler = async (event) => {
         // Normalize user data format
         // Determine userId based on user type:
         // - Federated users (Okta, IdentityCenter): use cognito:username (e.g., "IdentityCenter_user@example.com")
-        // - Native Cognito users: use email (cognito:username is a UUID for native users)
+        // - Native Cognito users: use their verified email (cognito:username is a UUID for native users)
         const cognitoUsername = userData['cognito:username'] || '';
-        const isFederatedUser = cognitoUsername.includes('_') && !/^[0-9a-f-]{36}$/i.test(cognitoUsername);
+        const isFederatedUser = tokenType === 'cognito' && isFederatedToken(userData);
+        if (tokenType === 'cognito' && !isFederatedUser && !isEmailVerified(userData)) {
+            throw new Error('Email address not verified');
+        }
         const userId = tokenType === 'cognito'
             ? (isFederatedUser ? cognitoUsername : userData.email)
             : (userData.sub || userData.username);
@@ -239,6 +269,8 @@ exports.handler = async (event) => {
                 firstName: normalizedUser.firstName,
                 lastName: normalizedUser.lastName,
                 isAdmin: normalizedUser.isAdmin ? 'true' : 'false',
+                // Set only from the token's identities claim (see isFederatedToken).
+                federated: isFederatedUser ? 'true' : 'false',
                 tokenType: tokenType
             }
         };

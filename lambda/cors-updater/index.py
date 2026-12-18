@@ -28,6 +28,52 @@ def send_response(event, context, status, data=None):
     print(f"Response status: {response.status}")
 
 
+# UpdateUserPoolClient replaces every client setting, so the current values
+# of these fields are passed back unchanged.
+CARRIED_CLIENT_FIELDS = (
+    'ClientName', 'RefreshTokenValidity', 'AccessTokenValidity', 'IdTokenValidity',
+    'TokenValidityUnits', 'ReadAttributes', 'ExplicitAuthFlows', 'DefaultRedirectURI',
+    'AnalyticsConfiguration', 'PreventUserExistenceErrors', 'EnableTokenRevocation',
+    'EnablePropagateAdditionalUserContextData', 'AuthSessionValidity', 'RefreshTokenRotation',
+)
+
+DEFAULT_EXPLICIT_AUTH_FLOWS = [
+    'ALLOW_USER_SRP_AUTH',
+    'ALLOW_ADMIN_USER_PASSWORD_AUTH',
+    'ALLOW_USER_PASSWORD_AUTH',
+    'ALLOW_REFRESH_TOKEN_AUTH',
+]
+
+# The attributes users may change themselves (CLIENT_WRITE_ATTRIBUTES in
+# lib/constructs/auth-construct.ts, passed in ENFORCED_WRITE_ATTRIBUTES).
+DEFAULT_WRITE_ATTRIBUTES = 'email,family_name,given_name'
+
+
+def write_attributes():
+    raw = os.environ.get('ENFORCED_WRITE_ATTRIBUTES') or DEFAULT_WRITE_ATTRIBUTES
+    return [a.strip() for a in raw.split(',') if a.strip()]
+
+
+def client_update_kwargs(client_config, user_pool_id, client_id, supported_providers, callback_urls, logout_urls):
+    """UpdateUserPoolClient arguments: the client's current settings, with the
+    identity providers, OAuth settings and URLs this function sets, and
+    WriteAttributes set to the attributes users may change themselves."""
+    kwargs = {k: client_config[k] for k in CARRIED_CLIENT_FIELDS if client_config.get(k) is not None}
+    kwargs.setdefault('ExplicitAuthFlows', DEFAULT_EXPLICIT_AUTH_FLOWS)
+    kwargs.update(
+        UserPoolId=user_pool_id,
+        ClientId=client_id,
+        SupportedIdentityProviders=supported_providers,
+        AllowedOAuthFlowsUserPoolClient=True,
+        AllowedOAuthFlows=['code'],
+        AllowedOAuthScopes=['email', 'openid', 'profile'],
+        CallbackURLs=callback_urls,
+        LogoutURLs=logout_urls,
+        WriteAttributes=write_attributes(),
+    )
+    return kwargs
+
+
 def update_cognito_callback_urls(frontend_url, pascal_case_name):
     """Update Cognito User Pool Client callback URLs with the real frontend URL"""
     ssm = boto3.client('ssm')
@@ -69,22 +115,8 @@ def update_cognito_callback_urls(frontend_url, pascal_case_name):
         print(f'Supported providers: {supported_providers}')
         
         # Update the user pool client with real URLs
-        cognito.update_user_pool_client(
-            UserPoolId=user_pool_id,
-            ClientId=client_id,
-            SupportedIdentityProviders=supported_providers,
-            AllowedOAuthFlowsUserPoolClient=True,
-            AllowedOAuthFlows=['code'],
-            AllowedOAuthScopes=['email', 'openid', 'profile'],
-            CallbackURLs=callback_urls,
-            LogoutURLs=logout_urls,
-            ExplicitAuthFlows=client_config.get('ExplicitAuthFlows', [
-                'ALLOW_USER_SRP_AUTH',
-                'ALLOW_ADMIN_USER_PASSWORD_AUTH',
-                'ALLOW_USER_PASSWORD_AUTH',
-                'ALLOW_REFRESH_TOKEN_AUTH',
-            ]),
-        )
+        cognito.update_user_pool_client(**client_update_kwargs(
+            client_config, user_pool_id, client_id, supported_providers, callback_urls, logout_urls))
         
         print('Successfully updated Cognito callback URLs')
         return True

@@ -10,7 +10,7 @@ const { DirectoryServiceClient, DescribeDirectoriesCommand } = require('@aws-sdk
 const { DirectoryServiceDataClient, ListGroupMembersCommand } = require('@aws-sdk/client-directory-service-data');
 const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
 const { CognitoIdentityProviderClient, ListUsersCommand } = require('@aws-sdk/client-cognito-identity-provider');
-const { requireAdmin, requireSelfOrAdmin } = require('../shared/authz');
+const { requireAdmin, requireSelfOrAdmin, assigneeIds } = require('../shared/authz');
 const { requestSummary } = require('../shared/log-redact');
 
 const dynamoClient = new DynamoDBClient({ region: process.env.AWS_REGION });
@@ -421,12 +421,9 @@ async function getWorkstations(event) {
           
           console.log(`Checking DynamoDB group memberships in ${(groupsResult.Items || []).length} groups`);
           
-          // Build variants for group membership check (with and without IdP prefix)
-          const memberVariants = [userIdForQuery];
-          if (userIdForQuery.includes('_')) {
-            const stripped = userIdForQuery.split('_').slice(1).join('_');
-            if (stripped && stripped !== userIdForQuery) memberVariants.push(stripped);
-          }
+          // The caller's own id, plus the bare email for a federated
+          // Identity Center sign-in (see assigneeIds)
+          const memberVariants = assigneeIds(event);
           
           for (const group of groupsResult.Items || []) {
             const members = group.members || [];
@@ -476,17 +473,11 @@ async function getWorkstations(event) {
       }
       
       // Query workstations assigned directly to user
-      // Also query with stripped userId (without IdP prefix) to handle workstations
-      // assigned before the user first logged in via Cognito (Identity Center sync
+      // A federated Identity Center user also gets workstations assigned to
+      // their bare email before the first sign-in (Identity Center sync
       // stores userId without the "IdentityCenter_" prefix, but after login the
-      // Cognito username includes it)
-      const userIdVariants = [userIdForQuery];
-      if (userIdForQuery.includes('_')) {
-        const strippedId = userIdForQuery.split('_').slice(1).join('_');
-        if (strippedId && strippedId !== userIdForQuery) {
-          userIdVariants.push(strippedId);
-        }
-      }
+      // Cognito username includes it). See assigneeIds.
+      const userIdVariants = tokenType === 'cognito' ? assigneeIds(event) : [userIdForQuery];
       console.log(`Querying GSI with ${userIdVariants.length} user ID variants`);
       
       const directQueries = userIdVariants.map(uid =>

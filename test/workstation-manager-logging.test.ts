@@ -67,7 +67,8 @@ function listEvent(username: string, tokenType: string): any {
     multiValueHeaders: { Authorization: [`Bearer ${TOKEN}`] },
     requestContext: {
       requestId: 'req-wm-0001',
-      authorizer: { username, email: `${username}@${D}`, isAdmin: 'false', tokenType },
+      // The Cognito caller is a federated Identity Center user.
+      authorizer: { username, email: `${username}@${D}`, isAdmin: 'false', federated: String(tokenType === 'cognito'), tokenType },
       identity: { sourceIp: '198.51.100.9' },
     },
     body: null,

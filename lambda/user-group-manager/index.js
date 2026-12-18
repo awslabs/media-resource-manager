@@ -8,7 +8,7 @@ const { DirectoryServiceDataClient, CreateUserCommand, UpdateUserCommand, Disabl
 const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
 const { CognitoIdentityProviderClient, ListUsersCommand, AdminListGroupsForUserCommand } = require('@aws-sdk/client-cognito-identity-provider');
 const crypto = require('crypto');
-const { requireAdmin } = require('../shared/authz');
+const { requireAdmin, isCognitoAdmin } = require('../shared/authz');
 
 const dynamoClient = new DynamoDBClient({});
 const dynamodb = DynamoDBDocumentClient.from(dynamoClient);
@@ -353,7 +353,6 @@ async function getUsersFromCognito() {
     
     // Get admin group configuration for role detection
     const adminGroupConfig = await getAdminGroupName();
-    const validAdminGroups = adminGroupConfig.split(',').map(g => g.trim().toLowerCase());
     
     // Fetch all users from Cognito (handles pagination)
     let allUsers = [];
@@ -391,20 +390,6 @@ async function getUsersFromCognito() {
       }
     }
     
-    // Helper to normalize groups
-    const normalizeGroups = (groups) => {
-      if (Array.isArray(groups)) {
-        // Clean any brackets from individual group IDs (edge case from IdP)
-        return groups.map(g => g.replace(/^\[|\]$/g, '').trim());
-      }
-      if (typeof groups === 'string' && groups) {
-        // Remove surrounding brackets if present (e.g., "[guid1,guid2]" -> "guid1,guid2")
-        const cleaned = groups.replace(/^\[|\]$/g, '').trim();
-        return cleaned.split(',').map(g => g.trim());
-      }
-      return [];
-    };
-
     // Map Cognito users to our expected format (async to fetch group memberships)
     const cognitoUserIds = new Set(); // Track Cognito user IDs for deduplication
     const users = await Promise.all(allUsers.map(async (cognitoUser) => {
@@ -432,16 +417,6 @@ async function getUsersFromCognito() {
       // Find user's groups from DynamoDB group memberships
       const userGroups = userGroupMap.get(username) || userGroupMap.get(userId) || [];
       
-      // Collect groups from all possible sources for admin detection:
-      // 1. custom:groups attribute (Identity Center sends group IDs here)
-      // 2. cognito:groups (Cognito native groups)
-      // 3. groups attribute (some IdPs use this)
-      // 4. DynamoDB group memberships
-      // 5. Cognito User Pool group memberships (fetched via AdminListGroupsForUser)
-      const customGroups = attributes['custom:groups'] || '';
-      const cognitoGroups = attributes['cognito:groups'] || '';
-      const directGroups = attributes['groups'] || '';
-      
       // Fetch Cognito User Pool group memberships for this user
       let cognitoPoolGroups = [];
       try {
@@ -454,22 +429,9 @@ async function getUsersFromCognito() {
         console.log('Could not fetch Cognito groups for user', username + ':', error.message);
       }
       
-      const allUserGroups = [
-        ...normalizeGroups(customGroups),
-        ...normalizeGroups(cognitoGroups),
-        ...normalizeGroups(directGroups),
-        ...userGroups,
-        ...cognitoPoolGroups
-      ];
-      
-      // Check admin status from multiple sources:
-      // 1. custom:isAdmin attribute (native Cognito users)
-      // 2. Group membership matching AdminGroupName (federated users or Cognito groups)
-      const isAdminFromAttribute = attributes['custom:isAdmin'] === 'true';
-      const isAdminFromGroup = allUserGroups.some(userGroup => 
-        validAdminGroups.includes(userGroup.toLowerCase())
-      );
-      const isAdmin = isAdminFromAttribute || isAdminFromGroup;
+      // Administrator as the API decides it: Cognito group membership (and,
+      // for federated users, the IdP-mapped custom:groups).
+      const isAdmin = isCognitoAdmin(attributes, cognitoPoolGroups, adminGroupConfig);
       
       return {
         userId: userId,

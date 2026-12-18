@@ -28,6 +28,7 @@ import { StorageStack } from './storage-stack';
 import { DataSyncStack } from './datasync-stack';
 import { lambdaCodeWithShared } from './lambda-code';
 import { regionalHubTemplateVersion } from './regional-hub-version';
+import { CLIENT_WRITE_ATTRIBUTES } from './constructs/auth-construct';
 
 export interface ApiStackProps extends cdk.StackProps {
   productName: string;
@@ -486,7 +487,8 @@ export class ApiStack extends cdk.Stack {
         'ds:*',
         'ds-data:*',
         'ssm:GetParameter',
-        'cognito-idp:AdminGetUser'
+        'cognito-idp:AdminGetUser',
+        'cognito-idp:AdminListGroupsForUser'
       ],
       resources: ['*']
     }));
@@ -1977,6 +1979,8 @@ export class ApiStack extends cdk.Stack {
       environment: {
         API_ID: this.api.restApiId,
         PASCAL_CASE_NAME: props.pascalCaseName,
+        // WriteAttributes it sets on the app client with the callback URLs
+        ENFORCED_WRITE_ATTRIBUTES: CLIENT_WRITE_ATTRIBUTES.join(','),
       }
     });
 
