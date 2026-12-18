@@ -1130,6 +1130,8 @@ export class ApiStack extends cdk.Stack {
     // Store reference for other stacks
     this.dcvSessionManagerFunction = dcvSessionManagerFunction;
 
+    const brokerClientRotationFunction = this.addBrokerClientRotation(props, workstationSecurityGroup);
+
     // CORS: Deployed with a permissive wildcard so the API works immediately after CDK deploy.
     // The cors-updater Lambda tightens this to the specific frontend URL when it runs:
     // (1) from deploy.sh when API routes change, and (2) via EventBridge when the
@@ -1966,6 +1968,13 @@ export class ApiStack extends cdk.Stack {
     const dcvIntegration = integrate(dcvSessionManagerAlias);
     dcvResource.addMethod('POST', dcvIntegration, { authorizer });
 
+    // Broker API client rotation (admin only, checked in the function):
+    // GET the last result per Region, POST to rotate every Region.
+    const brokerCredentialsResource = dcvResource.addResource('broker-credentials');
+    const brokerCredentialsIntegration = integrate(brokerClientRotationFunction);
+    brokerCredentialsResource.addMethod('GET', brokerCredentialsIntegration, { authorizer });
+    brokerCredentialsResource.addMethod('POST', brokerCredentialsIntegration, { authorizer });
+
     // Store API endpoint in SSM Parameter Store for MCS module integration
     // Lambda function to update CORS when frontend URL parameter changes
     const corsUpdaterFunction = new lambda.Function(this, 'CorsUpdaterFunction', {
@@ -2063,5 +2072,103 @@ export class ApiStack extends cdk.Stack {
       value: this.api.url,
       description: 'Workstation Management API URL',
     });
+  }
+
+  /**
+   * DCV Session Manager broker API client rotation
+   * (lambda/broker-client-rotation). It registers a new client on the broker
+   * with Run Command, checks it gets a token, then unregisters the old ones.
+   * It runs on deploy (custom resource below, after the workstation stacks)
+   * and from the DCV page (/dcv/broker-credentials, admins), where it also
+   * invokes each regional hub's copy.
+   */
+  private addBrokerClientRotation(props: ApiStackProps, workstationSecurityGroup: ec2.ISecurityGroup): lambda.Function {
+    const acronym = props.acronym.toLowerCase();
+    const functionName = `${acronym}-broker-client-rotation`;
+    const brokerAsgName = ssm.StringParameter.valueForStringParameter(this, `/${props.pascalCaseName}/DCV/SessionManager/AsgName`);
+    const fn = new lambda.Function(this, 'BrokerClientRotationFunction', {
+      functionName,
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: 'index.lambda_handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../lambda/broker-client-rotation')),
+      // A console run waits for the hubs' copies (5 minutes each, in parallel).
+      timeout: cdk.Duration.minutes(10),
+      memorySize: 256,
+      // A console run, the deploy custom resource and the page's status reads.
+      reservedConcurrentExecutions: 3,
+      // A console run is an asynchronous invoke; don't repeat it on its own.
+      retryAttempts: 0,
+      description: 'Rotates the DCV Session Manager broker API client',
+      vpc: props.vpc,
+      securityGroups: [workstationSecurityGroup],
+      environmentEncryption: props.dataEncryptionKey,
+      environment: {
+        PASCAL_CASE_NAME: props.pascalCaseName,
+        ACRONYM: props.acronym,
+        AWS_ACCOUNT_ID: this.account,
+        BROKER_ASG_NAME: brokerAsgName,
+        REGIONAL_HUBS_TABLE_NAME: props.regionalHubsTable.tableName,
+      },
+    });
+
+    const parameter = (region: string, name: string) =>
+      `arn:aws:ssm:${region}:${this.account}:parameter/${props.pascalCaseName}/${name}`;
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadBrokerClient',
+      actions: ['ssm:GetParameter'],
+      resources: ['Endpoint', 'ClientId', 'ClientPassword'].map(n => parameter(this.region, `DCV/SessionManager/${n}`)),
+    }));
+    // Each Region's last result: written by that Region's copy, or here when a
+    // hub's copy can't run; read for the DCV page.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RotationResults',
+      actions: ['ssm:GetParameter', 'ssm:PutParameter'],
+      resources: [parameter('*', 'DCV/BrokerClientRotation/LastResult')],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'FindBroker',
+      actions: ['autoscaling:DescribeAutoScalingGroups'],
+      resources: ['*'],
+    }));
+    // Run Command: only AWS-RunShellScript, only on the broker's instances.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RunShellScriptDocument',
+      actions: ['ssm:SendCommand'],
+      resources: [`arn:aws:ssm:${this.region}::document/AWS-RunShellScript`],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RunOnBrokerOnly',
+      actions: ['ssm:SendCommand'],
+      resources: [`arn:aws:ec2:${this.region}:${this.account}:instance/*`],
+      conditions: { StringEquals: { 'ssm:resourceTag/aws:autoscaling:groupName': brokerAsgName } },
+    }));
+    // No resource-level permissions.
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'ReadCommandResult',
+      actions: ['ssm:GetCommandInvocation'],
+      resources: ['*'],
+    }));
+    fn.addToRolePolicy(new iam.PolicyStatement({
+      sid: 'RotateHubsAndStartRun',
+      actions: ['lambda:InvokeFunction'],
+      resources: [
+        `arn:aws:lambda:*:${this.account}:function:${acronym}-regional-broker-client-rotation`,
+        `arn:aws:lambda:${this.region}:${this.account}:function:${functionName}`,
+      ],
+    }));
+    props.regionalHubsTable.grantReadData(fn);
+    if (props.dataEncryptionKey) {
+      props.dataEncryptionKey.grantDecrypt(fn);
+    }
+
+    // Rotates the primary Region's client on deploy. It deploys after the
+    // workstation stacks, so the client is replaced after their roles change.
+    // Change Version to rotate again on a later deploy.
+    const provider = new cr.Provider(this, 'BrokerClientRotationProvider', { onEventHandler: fn });
+    new cdk.CustomResource(this, 'BrokerClientRotation', {
+      serviceToken: provider.serviceToken,
+      properties: { Version: '1' },
+    });
+    return fn;
   }
 }

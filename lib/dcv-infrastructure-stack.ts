@@ -721,6 +721,14 @@ ${connectionGatewayInstallScript}`;
     this.sessionManagerInstance.attachToNetworkTargetGroup(sessionManagerApiTargetGroup);
     this.sessionManagerInstance.attachToNetworkTargetGroup(sessionManagerResolverTargetGroup);
 
+    // The broker API client rotation (API stack) finds the broker through its
+    // Auto Scaling group and may run commands only on that group's instances.
+    new ssm.StringParameter(this, 'SessionManagerAsgNameParameter', {
+      parameterName: `/${props.pascalCaseName}/DCV/SessionManager/AsgName`,
+      stringValue: this.sessionManagerInstance.autoScalingGroupName,
+      description: 'Auto Scaling group of the DCV Session Manager broker',
+    });
+
     // Store NLB DNS name in the parameter that workstations actually use
     new ssm.StringParameter(this, 'SessionManagerEndpoint', {
       parameterName: `/${props.pascalCaseName}/DCV/SessionManager/Endpoint`,

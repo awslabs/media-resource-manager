@@ -288,6 +288,10 @@ function getLambdaAssetLocations() {
       bucket: process.env.LAMBDA_ASSET_CONFIGURE_ONTAP_CIFS_BUCKET,
       key: process.env.LAMBDA_ASSET_CONFIGURE_ONTAP_CIFS_KEY,
     },
+    brokerClientRotation: {
+      bucket: process.env.LAMBDA_ASSET_BROKER_CLIENT_ROTATION_BUCKET,
+      key: process.env.LAMBDA_ASSET_BROKER_CLIENT_ROTATION_KEY,
+    },
   };
 }
 
@@ -3698,7 +3702,113 @@ function generateDcvLambdaResources(acronymLower, privateSubnetRefs, lambdaAsset
     };
   }
 
+  if (lambdaAssets.brokerClientRotation && lambdaAssets.brokerClientRotation.bucket) {
+    Object.assign(resources, generateBrokerClientRotationResources(acronymLower, privateSubnetRefs, lambdaAssets, productName, acronym, regionCode));
+  }
+
   return resources;
+}
+
+/**
+ * The hub's copy of lambda/broker-client-rotation and the custom resource
+ * that runs it on every hub create and update (CodeVersion is the hub code
+ * fingerprint). It replaces the hub broker's API client after the hub's
+ * roles have their new policies, and keeps the old clients when the new one
+ * doesn't work. It always answers CloudFormation with SUCCESS: the result is
+ * in /<ProductName>/DCV/BrokerClientRotation/LastResult and on the DCV page.
+ */
+function generateBrokerClientRotationResources(acronymLower, privateSubnetRefs, lambdaAssets, productName, acronym, regionCode) {
+  const parameter = (name) => ({ 'Fn::Sub': `arn:aws:ssm:\${AWS::Region}:\${AWS::AccountId}:parameter/\${ProductName}/${name}` });
+  return {
+    BrokerClientRotationRole: {
+      Type: 'AWS::IAM::Role',
+      Properties: {
+        RoleName: buildIamName(productName, acronym, 'BrokerRotation', 'Role', regionCode),
+        AssumeRolePolicyDocument: {
+          Version: '2012-10-17',
+          Statement: [{ Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' }]
+        },
+        ManagedPolicyArns: ['arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole'],
+        Policies: [{
+          PolicyName: 'BrokerClientRotation',
+          PolicyDocument: {
+            Version: '2012-10-17',
+            Statement: [
+              {
+                Sid: 'ReadBrokerClient',
+                Effect: 'Allow',
+                Action: ['ssm:GetParameter'],
+                Resource: ['Endpoint', 'ClientId', 'ClientPassword'].map(n => parameter(`DCV/SessionManager/${n}`))
+              },
+              {
+                Sid: 'RotationResult',
+                Effect: 'Allow',
+                Action: ['ssm:GetParameter', 'ssm:PutParameter'],
+                Resource: parameter('DCV/BrokerClientRotation/LastResult')
+              },
+              { Sid: 'FindBroker', Effect: 'Allow', Action: ['autoscaling:DescribeAutoScalingGroups'], Resource: '*' },
+              // Run Command: only AWS-RunShellScript, only on this hub's broker.
+              {
+                Sid: 'RunShellScriptDocument',
+                Effect: 'Allow',
+                Action: ['ssm:SendCommand'],
+                Resource: { 'Fn::Sub': 'arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript' }
+              },
+              {
+                Sid: 'RunOnBrokerOnly',
+                Effect: 'Allow',
+                Action: ['ssm:SendCommand'],
+                Resource: { 'Fn::Sub': 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*' },
+                Condition: { StringEquals: { 'ssm:resourceTag/aws:autoscaling:groupName': { Ref: 'SessionManagerASG' } } }
+              },
+              { Sid: 'ReadCommandResult', Effect: 'Allow', Action: ['ssm:GetCommandInvocation'], Resource: '*' }
+            ]
+          }
+        }]
+      }
+    },
+
+    BrokerClientRotationFunction: {
+      Type: 'AWS::Lambda::Function',
+      Properties: {
+        FunctionName: `${acronymLower}-regional-broker-client-rotation`,
+        Runtime: 'python3.12',
+        Handler: 'index.lambda_handler',
+        Role: { 'Fn::GetAtt': ['BrokerClientRotationRole', 'Arn'] },
+        Timeout: 300,
+        MemorySize: 256,
+        ReservedConcurrentExecutions: 2,
+        VpcConfig: {
+          SubnetIds: privateSubnetRefs,
+          SecurityGroupIds: [{ Ref: 'DcvLambdaSecurityGroup' }]
+        },
+        Environment: {
+          Variables: {
+            PASCAL_CASE_NAME: { Ref: 'ProductName' },
+            BROKER_ASG_NAME: { Ref: 'SessionManagerASG' },
+            HUB: 'true'
+          }
+        },
+        Code: {
+          S3Bucket: lambdaAssets.brokerClientRotation.bucket,
+          S3Key: lambdaAssets.brokerClientRotation.key
+        }
+      }
+    },
+
+    // After WorkstationRole (its Deny on the client parameters) and the
+    // broker. The ASG depends on the NAT gateway, so on stack delete this is
+    // deleted while the function can still answer CloudFormation.
+    BrokerClientRotation: {
+      Type: 'Custom::BrokerClientRotation',
+      DependsOn: ['WorkstationRole', 'SessionManagerASG', 'SessionManagerEndpointParameter'],
+      Properties: {
+        ServiceToken: { 'Fn::GetAtt': ['BrokerClientRotationFunction', 'Arn'] },
+        CodeVersion: process.env.TEMPLATE_VERSION || '',
+        RotationVersion: '1'
+      }
+    }
+  };
 }
 
 

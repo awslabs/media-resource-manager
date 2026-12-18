@@ -28,6 +28,7 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import AppLayoutAntd from '../components/AppLayoutAntd';
+import BrokerCredentialsCard from '../components/BrokerCredentialsCard';
 import { apiCall } from '../utils/api';
 import { getAuthToken } from '../utils/auth';
 
@@ -794,6 +795,8 @@ const DcvSessionsAntd: React.FC<DcvSessionsAntdProps> = ({
               }}
             />
           </Card>
+
+          {isAdmin && <BrokerCredentialsCard />}
         </Space>
       </div>
     </AppLayoutAntd>
