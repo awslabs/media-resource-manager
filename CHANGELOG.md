@@ -12,12 +12,374 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-18
+
+Scopes workstation access to the storage attached to each workstation,
+gives each standalone workstation its own local administrator password,
+matches workstation owners by their whole verified identity, limits storage
+reads to administrators and to the users of attached workstations, and
+rotates the DCV Session Manager broker API client automatically, with a
+**Rotate broker credentials** button on the **DCV** page. The pipeline
+template is the same as in 1.7.1. The regional hub code changed, so update
+each hub after the deploy. The deploy and the hub Update don't replace the
+DCV Connection Gateways or a running Session Manager, so DCV sessions stay
+connected.
+
+### Upgrade steps
+
+- **Pipeline template changed: no.** Take the
+  [quick path](docs/UPGRADING.md#quick-path): set `GitBranch` to the new tag,
+  or start a build when `GitBranch` is `main`. The deploy takes about 20 to
+  25 minutes longer than usual: it replaces the install script agent's
+  AgentCore runtime (it gets a new runtime ID and a new log group
+  `/aws/bedrock-agentcore/runtimes/<runtime ID>-DEFAULT`), and the old
+  runtime's deletion takes most of that time.
+- No action needed for Mountpoint for S3 storage. The deploy grants each
+  storage that is attached to a workstation with **Auto mount** on, so
+  existing mounts keep working. While the Dcv-Infrastructure stack updates,
+  open Mountpoint for S3 mounts can return access errors for a few minutes,
+  so avoid writing to them during the deploy.
+- Mountpoint for S3 grants are held in up to 4 customer managed policies
+  on the workstation instance role, which then has at most 7 managed
+  policies (IAM allows 10 by default). Their total size limits how many
+  attachments a deployment can have. A storage without a prefix takes
+  about 310 to 380 characters, depending on the bucket name length, plus
+  24 per workstation it is attached to; a storage with a prefix takes about
+  470 plus 48 per workstation. The 4 policies hold about 24,000 characters.
+  For example, with 30-character bucket names and no prefixes:
+
+  | Workstations per storage | Storages |
+  |---|---|
+  | 1 | 76 |
+  | 10 | 44 |
+  | 25 | 24 |
+  | 50 | 16 |
+
+  One storage can be attached to up to about 240 workstations (about 117
+  with a prefix). When there is no room left, the mount request fails with
+  "Mountpoint for S3 access is full" in the S3 mount manager log and in the
+  console, and that storage gets no grant. Storages that already have a
+  grant keep it. Switch **Auto mount** off where it is not needed to free
+  room. If the deploy finds more existing attachments than fit, the
+  Dcv-Infrastructure stack update fails and rolls back.
+- FSx for Windows on standalone workstations: the deploy creates the
+  `MRM-FsxShare` domain user (AdMode `managed`) and rewrites the SMB mount
+  secret of every Windows workstation that has storage attached, so its
+  mounts use that account, and sends running workstations the current
+  logon script. Stopped standalone Windows workstations get the new secret
+  at once and the current logon script at their next start; in a regional
+  hub Region, at their next start from the console (this also replaces any
+  logon script from a release before 1.6.0). Domain-joined workstations are
+  unchanged.
+- At that first start the previous logon script can still run once at the
+  automatic sign-in while the new one is being written; it is replaced
+  right after, and the account rotation below sets a new password for the
+  account it used.
+- AdMode `connector`: to keep FSx for Windows mounts on standalone
+  workstations, create a domain user in your directory with access to the
+  FSx for Windows shares only (not a member of an administrators group),
+  store `{"username": "...", "password": "..."}` in Secrets Manager, and
+  pass its ARN as `AdFsxShareAccountSecretArn` (for example in
+  `MRM_PARAM_OVERRIDES` on the next build). Without it, standalone
+  workstations don't mount FSx for Windows storage, and the mount log says
+  that no FSx share account is configured.
+- After the upgrade, rotate the account that standalone workstations used
+  for FSx for Windows mounts before, if a standalone Windows workstation
+  has ever had FSx for Windows storage attached:
+  - AdMode `managed` (ResourceAdmin):
+    1. Put a new password in the `password` field of the secret
+       `/<ProductName>/Identity/ResourceAdminActiveDirectoryLoginCredentials`.
+    2. Invoke the `<acronym>-resourceadmin-password-refresh` function once
+       (Lambda console, **Test**, any event); it sets ResourceAdmin's
+       password in the directory to the stored value.
+    3. For each FSx for Windows file system, give FSx the new password:
+       `aws fsx update-file-system --file-system-id <id>
+       --windows-configuration
+       "SelfManagedActiveDirectoryConfiguration={UserName=ResourceAdmin,Password=<new password>}"`.
+    4. Update the password of any DataSync SMB location that uses
+       ResourceAdmin.
+    5. Review the members of `AWS Delegated Administrators` and recent
+       directory changes.
+  - AdMode `connector`: change the service account's password in your
+    directory, update its secret (`AdServiceAccountSecretArn`), and give
+    the new password to each FSx for Windows file system and DataSync SMB
+    location that uses it, as in steps 3 and 4.
+- FSx for ONTAP: the deploy applies the new access rules to every existing
+  ONTAP volume (NFS export rule and SMB share access). Linux and macOS
+  workstations it is attached to with **Auto mount** on keep their mounts.
+  A Linux or macOS workstation that mounts a volume it isn't attached to
+  with **Auto mount** on loses access; attach the storage to it in the
+  console with **Auto mount** on. Existing volume permissions and
+  files are not changed. ONTAP storage in a regional hub Region gets the
+  rules after its hub **Update**: the regional hub code changed
+  (fingerprint `f93d694ac8457a5d`), so **Regions** offers one.
+- FSx for ONTAP: root on a workstation maps to an unprivileged user on
+  the volume. A script that changes ownership or writes files owned by
+  other users as root over NFS needs to run as the file owner instead.
+- FSx for ONTAP volumes created before this release keep the mode and
+  owner of their root directory. Root on a workstation maps to UID 65534,
+  so it can't change them with `chmod` or `chown`. Check them on an attached Linux
+  workstation with `stat -c '%a %u %g' <mount path>`. If Linux or macOS
+  users need to create files at the volume root and it isn't writable for
+  them (for example `755 65534 65534`), set it to 1777 (anyone with access
+  creates files; only a file's owner removes it) from a host in the VPC
+  that reaches the SVM management endpoint, with the `vsadmin` password
+  from the secret `/<ProductName>/Storage/<storageId>/OntapAdminCredentials`:
+  `ssh vsadmin@<SVM management DNS name>`, then
+  `volume modify -volume <SVM name>_vol1 -unix-permissions 1777`. Volumes
+  created with this release start with a 1777 root owned by UID 65534.
+- SMB access to FSx is not tied to attachments: Windows workstations mount
+  an FSx for ONTAP volume with that volume's one SMB user, and standalone
+  workstations mount FSx for Windows with the one FSx share account.
+  Detaching a storage removes the workstation's mount and its copy of the
+  credentials, but does not revoke the SMB user's or the share account's
+  access. NFS access follows the attachments (see **Security**).
+- Regional hubs: run **Update** on the **Regions** page for every hub right
+  after the deploy, so hub workstation roles, security groups and setup
+  documents get the changes described under **Security** (fingerprint
+  `f93d694ac8457a5d`). Until a hub is updated, creating or starting a
+  standalone Windows workstation in its Region fails at the auto-login
+  step, because the hub's auto-login document takes the new secret ARN
+  parameter only after the **Update**. Start the workstation again after
+  the **Update**.
+- The DCV Session Manager API client is rotated automatically: once in the
+  primary Region during the deploy that brings this release (after the
+  workstation stacks), and in each regional hub Region during the hub
+  **Update** after it. Later deploys don't rotate the primary Region again;
+  a hub rotates again on each **Update** that changes the hub code, and
+  administrators can rotate every Region at any time with **Rotate broker
+  credentials** on the **DCV** page. The regional hub permissions boundary
+  (`<ProductName>-RegionalHub-Boundary`) allows Run Command with
+  `AWS-RunShellScript` only on the hub's own Session Manager instances, for
+  the rotation function. A rotation registers a new
+  client on the broker, stores it in the Region's
+  `/<ProductName>/DCV/SessionManager/ClientId`, `ClientPassword` and
+  `ClientName` parameters, checks that it gets a token, and then unregisters
+  the other active clients. Connected sessions stay connected. Check the
+  result on the **DCV** page under **Broker API credentials** (one row per
+  Region), or in the parameter
+  `/<ProductName>/DCV/BrokerClientRotation/LastResult` of each Region.
+  - `rotated`: done. A message about clients that are still active means
+    the new client works but those old ones need `unregister-api-client`
+    (step 4 below).
+  - `skipped`: the broker was not reachable through Systems Manager, its
+    setup had not finished, or more than one broker was in service. Click
+    **Rotate broker credentials** on the **DCV** page when the broker is
+    back, or rotate by hand.
+  - `failed`: the old clients are kept, so the console keeps working.
+    Check the `<acronym>-broker-client-rotation` log (primary) or the
+    `<acronym>-regional-broker-client-rotation` log in the hub Region, then
+    click **Rotate broker credentials** again.
+- To rotate by hand, on the Session Manager instance of the Region (connect
+  with Session Manager):
+  1. `sudo -u root dcv-session-manager-broker describe-api-clients` lists
+     the clients. Note the `id` of each active one.
+  2. `sudo -u root dcv-session-manager-broker register-api-client
+     --client-name client-$(hostname)-$(date +%s)` registers a new client
+     and prints its `client-id` and `client-password` once.
+  3. Store them in that Region's parameters
+     `/<ProductName>/DCV/SessionManager/ClientId` (String),
+     `/<ProductName>/DCV/SessionManager/ClientPassword` (SecureString) and
+     `/<ProductName>/DCV/SessionManager/ClientName` (String) with
+     `aws ssm put-parameter --overwrite`. MRM's functions read them on every
+     call. Check that the console still connects to a workstation in that
+     Region.
+  4. Unregister each old client:
+     `sudo -u root dcv-session-manager-broker unregister-api-client
+     --client-id <old id>`.
+- Native Cognito users need a verified email address. The API accepts a
+  native user's sign-in only when the user's `email_verified` attribute is
+  `true`; other users can sign in but every API call returns 401. Users
+  created through `AdminEmails` or the `AdminOnboardingCommands` stack
+  output are verified. Users created another way, for example in the
+  Cognito console without **Mark email address as verified**, may not be.
+  Federated users (SAML or OIDC) and AD sign-ins are not affected. Before
+  the deploy, list the native users that are not verified:
+  `aws cognito-idp list-users --user-pool-id <user pool ID> --query
+  "Users[?(Attributes[?Name=='email_verified'].Value | [0]) != 'true' &&
+  !(Attributes[?Name=='identities'])].[Username,UserStatus]" --output text`.
+  After you confirm that the address belongs to the user, mark it verified:
+  `aws cognito-idp admin-update-user-attributes --user-pool-id <user pool ID>
+  --username <Username> --user-attributes Name=email_verified,Value=true`
+  (or **Mark email address as verified** on the user in the Cognito
+  console). The user signs in again afterwards.
+- The deploy updates the existing Cognito user pool in place (setting
+  `UserAttributeUpdateSettings`). When a user changes their email, the
+  verified address stays in use until they enter the code sent to the new
+  one.
+- A Cognito user is federated when their token carries Cognito's
+  `identities` claim. With an external user pool (`SsoUserPoolArn`), native
+  users whose username is not their `sub` and contains `_` are known by
+  their verified email, like other native users; assign their
+  workstations to that email.
+- The **Users** page and user details show a Cognito user as an
+  administrator when the API treats them as one: a member of the admin
+  group (`/<ProductName>/Auth/AdminGroupName`) in the user pool, or a
+  federated user whose identity provider maps them to it. A user shown as
+  an administrator only because of a `custom:isAdmin` value is shown as a
+  user; if they should be an administrator, add them to the admin group
+  in the user pool.
+- Workstation access checks compare the whole assignee id with the
+  signed-in user's id, ignoring case: the email for native Cognito users,
+  the Cognito username (`<provider>_<id>`, as the **Users** page lists it)
+  for federated users, and the user name for AD sign-ins. A federated
+  Identity Center user also matches a workstation assigned to the bare
+  email, as the Identity Center sync assigns it. A workstation assigned to
+  another form (for example `jdoe@corp.example` for the AD user `jdoe`, or
+  a bare email for a federated user of another provider) does not show for
+  that user and does not connect; edit the workstation in the console and
+  pick the user from the list.
+- The primary Region checks workstation ownership before it passes a
+  connect request to a regional hub, so hub workstations get the checks
+  above with the deploy. The hub **Update** (see above) brings the hub's
+  own copy of the DCV session function to the same code.
+- Standalone workstations get their own local administrator password (see
+  **Security**). New workstations get one when they are created. An
+  existing standalone Windows workstation gets one at its next start from
+  the console, which runs the auto-login setup again. To give a running
+  standalone Windows workstation its own password without a restart,
+  invoke the `<acronym>-autologin-configure-windows` function once with
+  `{"instanceId": "<instance ID>", "region": "<Region>"}` (Lambda console,
+  **Test**) and check that the `<ProductName>-Windows-AutoLoginConfigure`
+  command succeeds in Run Command. The user's open session stays signed
+  in. Domain-joined workstations are unchanged.
+- Existing Linux and macOS workstations keep their current default user
+  password. Their security groups allow only DCV traffic in, which
+  authenticates with Session Manager tokens, not that password. Recreate a
+  Linux or macOS workstation to give it its own password.
+- When every standalone Windows workstation has its own password, set a
+  new value for the product-wide secret
+  `/<ProductName>/Workstation/StandaloneAdminPassword`, which no workstation
+  reads now:
+  `aws secretsmanager put-secret-value --secret-id
+  /<ProductName>/Workstation/StandaloneAdminPassword --secret-string
+  "$(aws secretsmanager get-random-password --password-length 32
+  --exclude-punctuation --query RandomPassword --output text)"`. A later
+  release removes the secret and its parameter.
+- A workstation's admin password secret can be read only by that
+  workstation, administrators included. Use Session Manager for
+  administrator access to a workstation.
+
+### Added
+
+- Automatic rotation of the DCV Session Manager broker API client in each
+  Region (see **Upgrade steps** and **Security**). The **DCV** page shows a
+  **Broker API credentials** card to administrators, with the last
+  rotation in each Region and a **Rotate broker credentials** button that
+  rotates every Region now.
+
 ### Fixed
 
 - A Windows workstation created from a **(Latest)** Windows Server image is
   named for that image's version, for example `windows-server-2025-base-0001`
   for Windows Server 2025
   ([#175](https://github.com/awslabs/media-resource-manager/issues/175)).
+
+### Security
+
+- The workstation instance role denies S3 access to the product's own
+  buckets: the console website and its logs, the Image Builder uploads and
+  logs, the load balancer and media access logs, the Bedrock logs, the
+  regional hub templates and the CDK assets bucket.
+- Workstation roles are scoped to the storage attached to each workstation.
+  Each Mountpoint for S3 storage gets a grant that allows its bucket and
+  prefix only to the workstations it is attached to with **Auto mount** on.
+  The grants are packed into the policies `<ProductName>-WorkstationS3-1`
+  to `-4` under the IAM path `/<ProductName>/workstation-s3/`. Read-only
+  storage gets read access only, and delete access follows **Allow delete**.
+  The grants change when **Auto mount** is switched on or off and when a
+  workstation is deleted, and a storage that no workstation uses has no
+  grant. A mount request for a storage that is not attached to the
+  workstation with **Auto mount** on returns an error, and the console
+  shows mount errors after saving storage settings.
+- FSx for Windows mounts on standalone workstations use a dedicated share
+  account: a domain user that is not an administrator (`MRM-FsxShare` in
+  AdMode `managed`, `AdFsxShareAccountSecretArn` in AdMode `connector`).
+  The SMB mount secret of a workstation holds only that account and the
+  ONTAP SMB user, and the SMB mount manager can read only those secrets.
+  MRM sets the share account's password to its stored value every 30 days,
+  as for ResourceAdmin.
+- NFS access to an FSx for ONTAP volume is limited to the workstations it
+  is attached to: its NFS export rule allows only the private IPs of the
+  Linux and macOS workstations it is attached to with **Auto mount** on (a
+  workstation keeps its private IP across stop and start), and the rule
+  changes when **Auto mount** is switched on or off, on detach and on
+  workstation delete. A volume with no such workstation allows no NFS
+  client. Root on a workstation maps to an unprivileged user
+  (UID 65534) on the volume. SMB access uses one SMB user per volume: the
+  SMB share grants access to that user, and the user's access is not
+  revoked when the storage is detached from a workstation.
+  A new volume's root directory is owned by UID 65534 with mode 1777.
+- Workstation roles have no grant on product parameters; workstation setup
+  gets what it needs as document parameters. The Windows and Linux
+  workstation role, the macOS workstation role and the regional hub
+  workstation role deny reading the DCV Session Manager API client
+  parameters (`/<ProductName>/DCV/SessionManager/Client*`) in every Region;
+  those are read by MRM's functions that call the Session Manager API.
+- MRM rotates the DCV Session Manager API client of the primary Region on
+  the deploy that brings this release and of a regional hub on each hub
+  **Update** that changes the hub code, and administrators can rotate every
+  Region from the **DCV** page (**Rotate broker credentials**). The
+  rotation functions
+  (`<acronym>-broker-client-rotation` and, in each hub,
+  `<acronym>-regional-broker-client-rotation`) may run commands only with
+  `AWS-RunShellScript` and only on the instances of that Region's Session
+  Manager Auto Scaling group. The new client's password is written to its
+  parameter on the broker and is not in the command output, the function
+  log or the stored result. Automatic rotation expects one Session Manager
+  broker per Region, as deployed.
+- Each standalone workstation has its own random local administrator
+  password (Windows `Administrator`, Linux `ubuntu` or `rocky`, macOS
+  `ec2-user`), set when the workstation is created and, on Windows, at
+  every start. It is stored in the secret
+  `/<ProductName>/Workstation/<instanceId>/AdminPassword` in the primary
+  Region, whose resource policy lets only that workstation read it, and
+  the secret is deleted with the workstation. Workstation roles read only
+  their own per-workstation secrets (`.../<instanceId>/AdminPassword` and
+  `.../<instanceId>/SmbMount`), not
+  `/<ProductName>/Workstation/StandaloneAdminPassword`.
+- Workstation security groups in the primary Region and in regional hubs
+  allow no inbound SMB (TCP 445). Workstations reach FSx for Windows and
+  FSx for ONTAP SMB shares over outbound connections.
+- The API identifies a native Cognito user by their email only when
+  Cognito has verified it, and the user pool keeps the verified email in
+  use while a change to it waits for confirmation. A Cognito user is
+  federated only when their token carries Cognito's `identities` claim; the
+  form of the username does not decide it.
+- Every update of the Cognito app client sets the attributes users can
+  change themselves to `email`, `given_name` and `family_name`. The CORS
+  updater and the Okta, IAM Identity Center and Microsoft Entra ID SAML
+  setup scripts carry the client's other current settings through
+  (UpdateUserPoolClient replaces all of them). The **Users** page and user
+  details take a user's administrator status from Cognito group
+  membership, as the API does, not from `custom:isAdmin` or a native user's
+  `custom:groups`.
+- Workstation ownership checks (connect, the session connection check,
+  Keep Alive and the workstation list) compare the whole user id, ignoring
+  case. The only alias is the bare email for a federated Identity Center
+  user.
+- For a user who is not an administrator, a new DCV session's owner is the
+  workstation's default operating system user and its name is the user's
+  name; the `owner` and `sessionName` fields of the request are not used.
+  The session owner is URL-encoded in Session Manager API paths.
+- A regional hub create or update copies the hub Lambda code only into a
+  `<acronym>-lambda-assets-<account>-<Region>` bucket that this account
+  owns: every call to the bucket names the account as its expected owner,
+  and the create or update stops with an error when the bucket belongs to
+  another account or is in another Region. The template generator's access
+  to these buckets and the hub CloudFormation role's read of the hub
+  Lambda code are limited to buckets this account owns.
+- The storage list (`GET /storage`) is for administrators only, like the
+  storage write routes. Storage details (`GET /storage/{id}`) answer an
+  administrator, and a user for a storage attached to one of their
+  workstations with its ID, name and type only; other IDs get 403.
+- The Step Functions task token of an install script generation is
+  redacted in the `invoke-agentcore-with-token` log and is not part of the
+  install script agent's model prompt; the agent's callback uses the token
+  of the current invocation.
+- Dependencies: Vite 8.4.4 for the console build, and glob 14.0.9 and
+  minimatch 11.0.17 for the test tooling (npm `overrides` in
+  `package.json`).
 
 ## [1.7.1] - 2026-12-09
 
@@ -1025,7 +1387,8 @@ client prompt.
 Earlier releases are listed on the
 [GitHub releases page](https://github.com/awslabs/media-resource-manager/releases).
 
-[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.7.1...HEAD
+[Unreleased]: https://github.com/awslabs/media-resource-manager/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/awslabs/media-resource-manager/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/awslabs/media-resource-manager/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/awslabs/media-resource-manager/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/awslabs/media-resource-manager/compare/v1.6.1...v1.6.2

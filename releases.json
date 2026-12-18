@@ -2,6 +2,15 @@
   "schemaVersion": 1,
   "releases": [
     {
+      "version": "1.8.0",
+      "pipelineTemplateChanged": false,
+      "hubUpdate": true,
+      "hubFingerprint": "f93d694ac8457a5d",
+      "sessionsDisconnect": false,
+      "adminAction": true,
+      "notes": "Update each regional hub after the deploy; the deploy takes about 20 to 25 minutes longer because it replaces the install script agent runtime. Read the 1.8.0 Upgrade steps: native Cognito users need a verified email, AdMode connector needs AdFsxShareAccountSecretArn for FSx for Windows on standalone workstations, rotate the account standalone workstations used for FSx for Windows mounts, and set a new value for the shared StandaloneAdminPassword secret once Windows workstations have their own passwords."
+    },
+    {
       "version": "1.7.1",
       "pipelineTemplateChanged": false,
       "hubUpdate": false,
