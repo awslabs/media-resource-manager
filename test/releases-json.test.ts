@@ -28,6 +28,8 @@ describe('releases.json', () => {
     for (const r of releases) {
       expect(r.version).toMatch(/^\d+\.\d+\.\d+$/);
       expect(typeof r.pipelineTemplateChanged).toBe('boolean');
+      // Entries written before the field was added don't have it.
+      expect(r.pipelineTemplateSha256 === undefined || /^[0-9a-f]{64}$/.test(String(r.pipelineTemplateSha256))).toBe(true);
       expect(typeof r.hubUpdate).toBe('boolean');
       expect(r.hubFingerprint === null || /^[0-9a-f]{16}$/.test(String(r.hubFingerprint))).toBe(true);
       expect(typeof r.sessionsDisconnect).toBe('boolean');

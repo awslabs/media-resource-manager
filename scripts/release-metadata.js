@@ -14,6 +14,9 @@
  *
  * - pipelineTemplateChanged: scripts/deploy-pipeline.yaml differs from the
  *   previous release tag.
+ * - pipelineTemplateSha256: SHA-256 of scripts/deploy-pipeline.yaml at the
+ *   ref, to compare with the template behind the README Launch Stack button
+ *   (scripts/check-hosted-template.sh).
  * - hubFingerprint: the regional hub templateVersion this release deploys
  *   (lib/regional-hub-version.ts), or null when it can't be reproduced.
  * - hubUpdate: hubs built by the previous release show Update available
@@ -23,6 +26,7 @@
  */
 
 const { execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -30,6 +34,7 @@ const path = require('path');
 const ROOT = path.join(__dirname, '..');
 const FILE = path.join(ROOT, 'releases.json');
 const FINGERPRINT_MODULE = 'lib/regional-hub-version.ts';
+const PIPELINE_TEMPLATE = 'scripts/deploy-pipeline.yaml';
 // Folders the hub fingerprint covers, including the folders that
 // lambda/generate-regional-hub-template links to.
 const HUB_PATHS = [
@@ -136,12 +141,16 @@ function main() {
     ? fp !== previousFp
     : differs(previous, ref, [...HUB_PATHS, FINGERPRINT_MODULE]);
 
-  entry.pipelineTemplateChanged = differs(previous, ref, ['scripts/deploy-pipeline.yaml']);
+  entry.pipelineTemplateChanged = differs(previous, ref, [PIPELINE_TEMPLATE]);
+  entry.pipelineTemplateSha256 = crypto.createHash('sha256')
+    .update(git(['show', `${ref}:${PIPELINE_TEMPLATE}`], { encoding: 'buffer' }))
+    .digest('hex');
   entry.hubUpdate = hubUpdate;
   entry.hubFingerprint = fp;
   const ordered = {
     version: entry.version,
     pipelineTemplateChanged: entry.pipelineTemplateChanged,
+    pipelineTemplateSha256: entry.pipelineTemplateSha256,
     hubUpdate: entry.hubUpdate,
     hubFingerprint: entry.hubFingerprint,
     sessionsDisconnect: entry.sessionsDisconnect,
@@ -151,7 +160,7 @@ function main() {
   data.releases[data.releases.indexOf(entry)] = ordered;
   data.releases.sort((a, b) => compareVersions(b.version, a.version));
   fs.writeFileSync(FILE, JSON.stringify(data, null, 2) + '\n');
-  console.log(`${version} (compared with ${previous}): pipelineTemplateChanged=${ordered.pipelineTemplateChanged} hubUpdate=${hubUpdate} hubFingerprint=${fp}`);
+  console.log(`${version} (compared with ${previous}): pipelineTemplateChanged=${ordered.pipelineTemplateChanged} pipelineTemplateSha256=${ordered.pipelineTemplateSha256} hubUpdate=${hubUpdate} hubFingerprint=${fp}`);
 }
 
 main();

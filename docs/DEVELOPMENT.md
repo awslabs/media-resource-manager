@@ -231,12 +231,34 @@ which fills in the computed fields and stops if the entry is missing:
 
 - `pipelineTemplateChanged`: `scripts/deploy-pipeline.yaml` differs from the
   previous release tag.
+- `pipelineTemplateSha256`: the SHA-256 of `scripts/deploy-pipeline.yaml` in
+  the release. Entries from before this field was added don't have it.
 - `hubFingerprint`: the regional hub `templateVersion` the release deploys
   (from `lib/regional-hub-version.ts`, computed on a clean export of the
   commit).
 - `hubUpdate`: the fingerprint differs from the previous release's.
 
 Run it with `--ref <tag>` to fill in an entry for an earlier tag.
+
+**Hosted Launch Stack template.** The Launch Stack buttons in `README.md`
+open CloudFormation with a copy of `scripts/deploy-pipeline.yaml` hosted in
+S3, because the template is too large to paste into the console. The
+repository can't update that copy, so a maintainer uploads it by hand. For
+every release:
+
+1. When `scripts/release.sh` reports that `scripts/deploy-pipeline.yaml`
+   changed since the previous release, upload the file from the release tag
+   to the hosted location the README buttons use, replacing the file at the
+   same path. The script prints the SHA-256 the upload must have, which is
+   also the release's `pipelineTemplateSha256`.
+2. Run `scripts/check-hosted-template.sh` from a checkout of the release tag.
+   It downloads the template the README buttons use and compares it with
+   `scripts/deploy-pipeline.yaml`. It prints `MATCH` and exits 0, or prints
+   `MISMATCH` and exits 1; it exits 2 when the README buttons point to
+   different URLs or the download fails. It needs no AWS credentials.
+3. On `MISMATCH`, upload the template as in step 1, even when this release
+   didn't change it, and run the check again. Publish the GitHub release
+   after the check prints `MATCH`.
 
 ## Architecture Rules
 
