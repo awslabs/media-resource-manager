@@ -12,6 +12,16 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/check-hosted-template.sh` compares the template behind the README
+  **Launch Stack** buttons with `scripts/deploy-pipeline.yaml` and prints
+  `MATCH` or `MISMATCH` with both SHA-256 values. `scripts/release.sh` says
+  when a release changed the pipeline template and the hosted copy needs an
+  upload, and `releases.json` records each release's
+  `pipelineTemplateSha256`. See
+  [Versioning and Releases](docs/DEVELOPMENT.md#versioning-and-releases).
+
 ### Fixed
 
 - A Windows workstation created from a **(Latest)** Windows Server image is
