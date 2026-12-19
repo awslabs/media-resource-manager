@@ -33,6 +33,7 @@ import { apiCall } from '../utils/api';
 
 interface StorageResource {
   storageId: string;
+  backupRetention?: number;
   name: string;
   type: string;
   status: string;
@@ -210,7 +211,7 @@ const StorageManagement: React.FC<StorageManagementProps> = ({ user, isAdmin, co
       {
         id: 'backupRetention',
         header: 'Backup Retention (days)',
-        cell: (item: StorageResource) => item.backupRetention || '-',
+        cell: (item: StorageResource) => item.backupRetention ?? '-',
         sortingField: 'backupRetention'
       },
       {
@@ -1120,7 +1121,7 @@ const StorageManagement: React.FC<StorageManagementProps> = ({ user, isAdmin, co
                           ...formData, 
                           configuration: { 
                             ...formData.configuration, 
-                            backupRetention: parseInt(detail.value) || 30 
+                            backupRetention: detail.value === '' ? 30 : parseInt(detail.value, 10)
                           } 
                         })}
                         placeholder="30"

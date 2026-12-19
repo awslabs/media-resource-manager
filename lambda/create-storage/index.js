@@ -481,7 +481,10 @@ async function createFsxOntapStorage(storageId, data, configuration, createdAt, 
   const minStorageCapacity = 1024 * configuration.haPairs;
   configuration.storageCapacity = Math.max(configuration.storageCapacity || minStorageCapacity, minStorageCapacity);
   configuration.volumeSize = configuration.volumeSize || 1024;
-  configuration.backupRetention = configuration.backupRetention || 30;
+  // Zero disables automatic backups. Only an unset or empty input needs the default.
+  if (configuration.backupRetention == null || configuration.backupRetention === '') {
+    configuration.backupRetention = 30;
+  }
   configuration.securityStyle = configuration.securityStyle || 'MIXED';
   configuration.tieringPolicy = configuration.tieringPolicy || 'AUTO';
   configuration.throughputCapacityPerHaPair = configuration.throughputCapacityPerHaPair || 3072;

@@ -133,7 +133,7 @@ const StorageDetails: React.FC = () => {
         { label: 'Deployment Type', value: details.deploymentType || '-' },
         { label: 'Volume Size', value: details.volumeSize ? `${details.volumeSize} GiB` : '-' },
         { label: 'Security Style', value: details.securityStyle || '-' },
-        { label: 'Backup Retention', value: details.backupRetention ? `${details.backupRetention} days` : '-' }
+        { label: 'Backup Retention', value: details.backupRetention != null ? `${details.backupRetention} days` : '-' }
       ];
     } else if (details.type === 'fsx-windows') {
       const resilienceRaw = (details.resilience || details.configuration?.resilience || 'multi-az').toString();
