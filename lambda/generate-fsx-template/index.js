@@ -370,7 +370,7 @@ function generateFsxOntapTemplate(storageId, storageName, configuration, product
       },
       "AutomaticBackupRetentionDays": {
         "Type": "Number",
-        "Default": configuration.backupRetention || 30,
+        "Default": configuration.backupRetention == null || configuration.backupRetention === '' ? 30 : configuration.backupRetention,
         "MinValue": 0,
         "MaxValue": 90,
         "Description": "Days to retain automatic backups"
@@ -658,7 +658,7 @@ exports.handler = async (event) => {
       { ParameterKey: 'ThroughputCapacityPerHaPair', ParameterValue: (configuration.throughputCapacityPerHaPair || 3072).toString() },
       { ParameterKey: 'HaPairs', ParameterValue: (configuration.haPairs || 1).toString() },
       { ParameterKey: 'DeploymentType', ParameterValue: configuration.deploymentType || 'SINGLE_AZ_2' },
-      { ParameterKey: 'AutomaticBackupRetentionDays', ParameterValue: (configuration.backupRetention || 30).toString() },
+      { ParameterKey: 'AutomaticBackupRetentionDays', ParameterValue: template.Parameters.AutomaticBackupRetentionDays.Default.toString() },
       { ParameterKey: 'VolumeSize', ParameterValue: (volumeSizeGiB * 1024).toString() },
       { ParameterKey: 'SecurityStyle', ParameterValue: configuration.securityStyle || 'MIXED' },
       { ParameterKey: 'ProductName', ParameterValue: productName },

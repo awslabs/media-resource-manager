@@ -279,7 +279,7 @@ umount ${details.mountPath}`;
                 <Descriptions.Item label="Deployment Type">{details.deploymentType || '-'}</Descriptions.Item>
                 <Descriptions.Item label="Volume Size">{details.volumeSize ? `${details.volumeSize} GiB` : '-'}</Descriptions.Item>
                 <Descriptions.Item label="Security Style">{details.securityStyle || '-'}</Descriptions.Item>
-                <Descriptions.Item label="Backup Retention">{details.backupRetention ? `${details.backupRetention} days` : '-'}</Descriptions.Item>
+                <Descriptions.Item label="Backup Retention">{details.backupRetention != null ? `${details.backupRetention} days` : '-'}</Descriptions.Item>
               </Descriptions>
             )}
             {details.type === 'fsx-windows' && (

@@ -63,7 +63,7 @@ exports.handler = async (event) => {
       // Use existing top-level values, or fall back to configuration for FSx Windows backwards compatibility
       storageCapacity: item.storageCapacity || item.configuration?.ssdStorageCapacity || item.configuration?.storageCapacity,
       throughput: item.throughput || item.configuration?.throughputCapacity || (item.configuration?.haPairs * item.configuration?.throughputCapacityPerHaPair),
-      backupRetention: item.backupRetention || item.configuration?.automaticBackupRetentionPeriod || item.configuration?.backupRetention,
+      backupRetention: item.backupRetention ?? item.configuration?.automaticBackupRetentionPeriod ?? item.configuration?.backupRetention,
       // Ensure region is always present (default to primary region for legacy storage)
       region: item.region || process.env.AWS_REGION,
       configuration: undefined // Remove the nested configuration object
