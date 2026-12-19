@@ -6,6 +6,9 @@ export {};
 const mockDynamoSend = jest.fn();
 const mockStart = jest.fn();
 
+jest.mock('@aws-sdk/client-ssm', () => ({
+  SSMClient: jest.fn(),
+}), { virtual: true });
 jest.mock('@aws-sdk/lib-dynamodb', () => ({
   DynamoDBDocumentClient: { from: () => ({ send: mockDynamoSend }) },
   PutCommand: jest.fn((input: unknown) => ({ input })),

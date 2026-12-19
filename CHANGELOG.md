@@ -16,7 +16,7 @@ upgrade to that version; a version without it needs only a redeploy.
 
 - FSx for NetApp ONTAP now honors a backup retention of 0 days to disable
   automatic backups. Leaving the field empty still defaults to 30 days
-  ([#186](https://github.com/awslabs/media-resource-manager/issues/186)).
+  ([#191](https://github.com/awslabs/media-resource-manager/pull/191)).
 
 ## [1.8.0] - 2026-12-18
 
