@@ -12,6 +12,14 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Add Volume** no longer leaves a new EBS volume behind when it can't
+  attach it. A device name that is already in use on the workstation is
+  refused before any volume is created, and a volume whose attach still
+  fails is deleted
+  ([#189](https://github.com/awslabs/media-resource-manager/issues/189)).
+
 ## [1.8.0] - 2026-12-18
 
 Scopes workstation access to the storage attached to each workstation,

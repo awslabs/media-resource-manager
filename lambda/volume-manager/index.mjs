@@ -95,6 +95,39 @@ async function runSsmCommand(ssm, instanceId, platform, commands) {
   throw new Error('SSM command timed out waiting for completion');
 }
 
+// Helper: device names already mapped on an instance (root device included)
+function devicesInUse(instance) {
+  const names = (instance.BlockDeviceMappings || []).map(b => b.DeviceName);
+  if (instance.RootDeviceName) names.push(instance.RootDeviceName);
+  return [...new Set(names.filter(Boolean))];
+}
+
+// Helper: delete a volume that Add Volume created but could not attach.
+// A failure here is logged and doesn't hide the attach error.
+async function deleteUnattachedVolume(context, ec2, volumeId) {
+  try {
+    await context.step('delete-unattached-volume', async () => {
+      try {
+        await ec2.send(new DeleteVolumeCommand({ VolumeId: volumeId }));
+        console.log(`Deleted volume ${volumeId} after the attach failed`);
+      } catch (err) {
+        if (err.name === 'InvalidVolume.NotFound') {
+          console.log(`Volume ${volumeId} is already gone`);
+          return;
+        }
+        if (err.name === 'VolumeInUse') {
+          // The attach went through after all; keep the volume.
+          console.error(`Volume ${volumeId} is in use, so it was not deleted`);
+          return;
+        }
+        throw err;
+      }
+    });
+  } catch (err) {
+    console.error(`Could not delete volume ${volumeId} after the attach failed; delete it by hand: ${err.message}`);
+  }
+}
+
 // ─── Add Volume ──────────────────────────────────────────────────────────────
 async function handleAddVolume(event, context) {
   const { instanceId, size, volumeType = 'gp3', deviceName } = event.body;
@@ -108,13 +141,26 @@ async function handleAddVolume(event, context) {
 
   const { ec2 } = getClients(workstation.region);
 
-  // Step 1: Get instance AZ
+  // Step 1: Get instance AZ and the device names already in use
   const instanceInfo = await context.step(async () => {
     const result = await ec2.send(new DescribeInstancesCommand({ InstanceIds: [instanceId] }));
     const instance = result.Reservations?.[0]?.Instances?.[0];
     if (!instance) throw new Error(`EC2 instance ${instanceId} not found`);
-    return { availabilityZone: instance.Placement?.AvailabilityZone };
+    return {
+      availabilityZone: instance.Placement?.AvailabilityZone,
+      devicesInUse: devicesInUse(instance),
+    };
   });
+
+  // Refuse a device name that is already taken before creating a volume,
+  // otherwise the attach fails and the new volume is left behind.
+  // (devicesInUse is missing when replaying a step checkpointed by an older version.)
+  if ((instanceInfo.devicesInUse || []).includes(deviceName)) {
+    console.error(`Device ${deviceName} is already in use on ${instanceId}; no volume created`);
+    return response(409, {
+      error: `Device name ${deviceName} is already in use on this workstation. Choose another device name.`,
+    });
+  }
 
   // Step 2: Create the EBS volume
   const volumeId = await context.step(async () => {
@@ -153,11 +199,18 @@ async function handleAddVolume(event, context) {
     }
   );
 
-  // Step 3: Attach the volume
-  await context.step(async () => {
-    await ec2.send(new AttachVolumeCommand({ VolumeId: volumeId, InstanceId: instanceId, Device: deviceName }));
-    console.log(`Attached volume ${volumeId} to ${instanceId} as ${deviceName}`);
-  });
+  // Step 3: Attach the volume. If the attach fails, delete the volume we just
+  // created (it is new and empty) so it isn't left in the account and billed.
+  try {
+    await context.step(async () => {
+      await ec2.send(new AttachVolumeCommand({ VolumeId: volumeId, InstanceId: instanceId, Device: deviceName }));
+      console.log(`Attached volume ${volumeId} to ${instanceId} as ${deviceName}`);
+    });
+  } catch (attachError) {
+    console.error(`Attaching volume ${volumeId} to ${instanceId} as ${deviceName} failed: ${attachError.message}`);
+    await deleteUnattachedVolume(context, ec2, volumeId);
+    throw attachError;
+  }
 
   return response(200, {
     message: `Volume ${volumeId} created and attached as ${deviceName}`,
