@@ -12,6 +12,12 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Fixed
+
+- The Workstations page keeps refreshing while a started workstation's DCV is
+  still starting, instead of stopping when EC2 reports the instance is running
+  ([#193](https://github.com/awslabs/media-resource-manager/pull/193)).
+
 ## [1.8.0] - 2026-12-18
 
 Scopes workstation access to the storage attached to each workstation,
