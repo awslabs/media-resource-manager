@@ -315,7 +315,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
       ['pending', 'starting', 'stopping'].includes(ws.instanceStatus) ||
       ['launching', 'installing-dcv', 'configuring-dcv', 'joining-domain', 'configuring-system', 'finalizing',
        'starting-instance', 'instance-running', 'configuring-autologin', 'starting-dcv-agents', 'dcv-ready', 'testing-dcv', 'dcv-session-created', 'cleaning-up'].includes(ws.status) ||
-      ws.dcvStatus === null || ws.dcvStatus === 'installing'
+      ws.dcvStatus === null || ws.dcvStatus === 'installing' || ws.dcvStatus === 'starting'
     );
 
     setIsAutoRefreshing(hasTransitionalStates);
@@ -711,7 +711,7 @@ const WorkstationManagementAntd: React.FC<WorkstationManagementAntdProps> = ({
           const allWorkstations = data.workstations || data || [];
           const ws = allWorkstations.find((w: any) => w.instanceId === instanceId);
           
-          if (ws && (ws.instanceStatus === 'running' || ws.dcvStatus === 'ready' || ws.dcvStatus === 'failed')) {
+          if (ws && (ws.dcvStatus === 'ready' || ws.dcvStatus === 'failed')) {
             clearInterval(pollInterval);
             setStartingInstances((prev) => {
               const newSet = new Set(prev);
