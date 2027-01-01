@@ -24,6 +24,20 @@ const REGIONAL_HUBS_TABLE = process.env.REGIONAL_HUBS_TABLE_NAME;
 const ONTAP_PASSWORD_LENGTH = 24;
 const ONTAP_PASSWORD_EXCLUDED_CHARACTERS = '"\'()+,-./:;<=>?[\\]_`{|}~';
 
+/**
+ * Sanitize a storage name for ONTAP SVM and volume names.
+ * ONTAP allows only alphanumeric characters and underscores, and those
+ * names must begin with a letter or underscore. A name that still starts
+ * with a digit after sanitization is prefixed with svm_.
+ */
+function sanitizeOntapName(storageName) {
+  let sanitizedName = storageName.replace(/[^a-zA-Z0-9_]/g, '_');
+  if (!/^[a-zA-Z_]/.test(sanitizedName)) {
+    sanitizedName = `svm_${sanitizedName}`;
+  }
+  return sanitizedName.substring(0, 190);
+}
+
 // Builds a {{resolve:secretsmanager:...}} reference to one JSON key of a
 // secret: a secret resource in this template, or a parameter holding a secret
 // name or ARN. CloudFormation resolves it when it creates the resource, so
@@ -292,7 +306,7 @@ function generateFsxOntapTemplate(storageId, storageName, configuration, product
   
   // Sanitize storage name for ONTAP resources (only alphanumeric and underscores allowed)
   // Must start with letter or underscore, max 203 chars
-  const sanitizedName = storageName.replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 190);
+  const sanitizedName = sanitizeOntapName(storageName);
 
   // Network configuration - use hardcoded values for regional hubs, SSM refs for primary
   let vpcIdRef, vpcCidrRef, subnetIds, preferredSubnetId;
@@ -642,7 +656,7 @@ exports.handler = async (event) => {
     // The stack generates the ONTAP admin password itself (OntapAdminPasswordSource).
     template = generateFsxOntapTemplate(storageId, name, configuration, productName, regionalNetworkConfig);
     // Sanitize name for ONTAP resources (only alphanumeric and underscores allowed)
-    const sanitizedName = name.replace(/[^a-zA-Z0-9_]/g, '_').substring(0, 190);
+    const sanitizedName = sanitizeOntapName(name);
     
     // Calculate minimum volume size for FlexGroup volumes
     // FlexGroup volumes have 8 constituents per HA pair, minimum 100 GiB per constituent

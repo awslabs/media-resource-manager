@@ -12,6 +12,12 @@ upgrade to that version; a version without it needs only a redeploy.
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating FSx for ONTAP storage whose name starts with a digit now prefixes
+  the SVM and volume names so they begin with a letter
+  ([#184](https://github.com/awslabs/media-resource-manager/issues/184)).
+
 ## [1.8.0] - 2026-12-18
 
 Scopes workstation access to the storage attached to each workstation,
